@@ -1,59 +1,150 @@
 #include "sentiment_analysis.h"
-#include <iostream>
+#include "web_scraping.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
 #include <sstream>
-#include <unordered_map>
-#include <cpr/cpr.h>
+#include <string>
+#include <utility>
 
+namespace {
 
-// Function to perform sentiment analysis using VADER
-double analyze_sentiment(const std::string& text) {
-    // Download VADER lexicon if not already downloaded
-    cpr::Response response = cpr::Get(cpr::Url{"https://raw.githubusercontent.com/cjhutto/vaderSentiment/master/vaderSentiment/vader_lexicon.txt"});
-    if (response.status_code != 200) {
-        std::cerr << "Error: Unable to download VADER lexicon." << std::endl;
-        return -1.0;
+std::string normalize_token(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (!std::ispunct(ch)) {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+        }
     }
+    return out;
+}
 
-    // Parse the lexicon data
-    std::istringstream iss(response.text);
-    std::string line;
+// Length-invariant compound score in [-1, 1] so long articles with mild
+// mean polarity do not saturate to +/-1.0 like short-tweet VADER alpha=15.
+double normalized_compound(double mean_score) noexcept {
+    constexpr double kScaleSq = 0.25;
+    const double denom = std::sqrt(mean_score * mean_score + kScaleSq);
+    return denom > 0.0 ? std::clamp(mean_score / denom, -1.0, 1.0) : 0.0;
+}
+
+std::string classify_compound(double compound) {
+    if (compound >= 0.05) return "positive";
+    if (compound <= -0.05) return "negative";
+    return "neutral";
+}
+
+} // namespace
+
+std::optional<SentimentAnalyzer> SentimentAnalyzer::from_stream(std::istream& input) {
     std::unordered_map<std::string, double> lexicon;
-    while (std::getline(iss, line)) {
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) continue;
         std::istringstream iss_line(line);
         std::string word;
-        double score;
+        double score = 0.0;
         if (iss_line >> word >> score) {
-            lexicon[word] = score;
+            std::string normalized = normalize_token(word);
+            if (!normalized.empty()) {
+                lexicon.emplace(std::move(normalized), score);
+            }
+        }
+    }
+    if (lexicon.empty()) {
+        return std::nullopt;
+    }
+    return SentimentAnalyzer(std::move(lexicon));
+}
+
+std::optional<SentimentAnalyzer> SentimentAnalyzer::from_file(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        return std::nullopt;
+    }
+    return from_stream(file);
+}
+
+std::optional<SentimentAnalyzer> SentimentAnalyzer::load_or_fetch(
+    const std::filesystem::path& cache_path,
+    const std::string& url) {
+    std::error_code ec;
+    if (!cache_path.empty() && std::filesystem::exists(cache_path, ec) &&
+        std::filesystem::file_size(cache_path, ec) > 0) {
+        if (auto loaded = from_file(cache_path); loaded.has_value()) {
+            return loaded;
         }
     }
 
-    // Tokenize the input text
-    std::istringstream iss_text(text);
-    std::string word;
+    FetchOptions opts;
+    opts.max_bytes = 4 * 1024 * 1024;
+    FetchResult response = fetch_url(url, opts);
+    if (!response.ok()) {
+        return std::nullopt;
+    }
+
+    std::istringstream iss(response.body);
+    auto analyzer = from_stream(iss);
+    if (!analyzer.has_value()) {
+        return std::nullopt;
+    }
+
+    if (!cache_path.empty()) {
+        if (cache_path.has_parent_path()) {
+            std::filesystem::create_directories(cache_path.parent_path(), ec);
+        }
+        std::ofstream out(cache_path, std::ios::trunc);
+        if (out.is_open()) {
+            out << response.body;
+        }
+    }
+
+    return analyzer;
+}
+
+std::optional<SentimentResult> SentimentAnalyzer::analyze(std::string_view text) const {
+    if (lexicon_.empty() || text.empty()) {
+        return std::nullopt;
+    }
+
     double total_score = 0.0;
-    int num_tokens = 0;
-    while (iss_text >> word) {
-        // Remove punctuation (you can add more characters if needed)
-        word.erase(std::remove_if(word.begin(), word.end(), [](char c) {
-            return std::ispunct(static_cast<unsigned char>(c));
-        }), word.end());
+    std::size_t matched_tokens = 0;
+    std::size_t total_tokens = 0;
 
-        // Convert to lowercase
-        std::transform(word.begin(), word.end(), word.begin(), [](char c) {
-            return std::tolower(static_cast<unsigned char>(c));
-        });
-
-        // Calculate the sentiment score
-        auto it = lexicon.find(word);
-        if (it != lexicon.end()) {
-            total_score += it->second;
-            num_tokens++;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
+            ++pos;
         }
+        if (pos >= text.size()) break;
+
+        std::size_t end = pos;
+        while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end]))) {
+            ++end;
+        }
+
+        std::string token = normalize_token(text.substr(pos, end - pos));
+        if (!token.empty()) {
+            ++total_tokens;
+            if (auto it = lexicon_.find(token); it != lexicon_.end()) {
+                total_score += it->second;
+                ++matched_tokens;
+            }
+        }
+        pos = end;
     }
 
-    if (num_tokens > 0) {
-        return total_score / num_tokens;
+    if (matched_tokens == 0) {
+        return std::nullopt;
     }
 
-    return -1.0;
+    SentimentResult result;
+    result.mean_score = total_score / static_cast<double>(matched_tokens);
+    result.compound = normalized_compound(result.mean_score);
+    result.matched_tokens = matched_tokens;
+    result.total_tokens = total_tokens;
+    result.label = classify_compound(result.compound);
+    return result;
 }

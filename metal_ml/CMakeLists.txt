@@ -1,0 +1,10 @@
+add_library(metal_ml metal_ml.cpp)
+target_include_directories(metal_ml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(metal_ml PRIVATE cscrape_warnings)
+
+if(CSCRAPE_HAS_MLX)
+    target_link_libraries(metal_ml PRIVATE mlx_cpp)
+    target_compile_definitions(metal_ml PUBLIC CSCRAPE_HAS_MLX=1)
+else()
+    target_compile_definitions(metal_ml PUBLIC CSCRAPE_HAS_MLX=0)
+endif()

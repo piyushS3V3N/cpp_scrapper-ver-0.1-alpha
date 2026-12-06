@@ -1,92 +1,77 @@
-# Web Scraper with Sentiment Analysis 
+# Web Scraper with Sentiment Analysis (`cscrape`)
 [![CMake](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml/badge.svg)](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml)
 
-This project is a C++ web scraper that fetches search results from DuckDuckGo and performs sentiment analysis on the content of each website. It uses libcurl for web requests, libxml2 for HTML parsing, cpr for HTTP requests, and jsoncpp for JSON handling.
+A modern C++20 web scraper and sentiment analysis pipeline that queries DuckDuckGo, fetches result pages concurrently with `libcurl`, extracts clean text and metadata with `libxml2`, scores sentiment with a cached VADER lexicon, and optionally exports ML-ready JSONL records.
+
+## Features
+
+- **Concurrent fetching**: Bounded worker pool over RAII-managed `libcurl` handles with connect/total timeouts, redirect limits, size caps, and automatic decompression.
+- **Clean HTML & structured extraction**: Strips boilerplate (`nav`, `footer`, `aside`, `form`, `script`, `style`, `svg`), isolates semantic `<main>`/`<article>` content, unwraps DuckDuckGo `uddg=` redirects, and extracts metadata (`description`, `og:site_name`, `published_at`, `canonical_url`, headings, `application/ld+json` blocks).
+- **Real-world pattern synthesis**: Classifies source domains (`encyclopedia`, `government`, `academic`, `statistics`, `news`, `developer`), extracts named entities, quantitative metrics, years, and query-focused highlight sentences, and synthesizes cross-source entity consensus and source-category sentiment divergence.
+- **Apple Silicon `mlx-lm` backend (`--llm`)**: Defaults to Apple's native **`mlx-lm`** stack on Metal GPU — connecting to `mlx_lm.server` (`http://127.0.0.1:8080/v1/chat/completions`) with automatic fallback to `mlx_lm.generate` (`mlx-cli`), plus optional `ollama` / `openai` compatibility.
+- **Native Apple Metal GPU (`mlx` C++)**: Uses Homebrew `mlx` (`libmlx.dylib`) directly in C++20 for GPU L2-normalized feature embeddings and cosine similarity (`matmul`).
+- **Cached VADER sentiment**: Downloads and caches `vader_lexicon.txt` once (`$XDG_CACHE_HOME/cscrape/` or `~/.cache/cscrape/`), returning `std::optional<SentimentResult>` with compound score, mean score, matched token ratio, and label.
+- **Apple Metal GPU similarity & deduplication (`mlx-c`)**: On macOS with `mlx-c` installed, computes L2-normalized feature embeddings and pairwise cosine similarity (`matmul`) on the Metal GPU to score query relevance and flag near-duplicate/syndicated pages (with a portable CPU fallback elsewhere).
+- **ML-ready JSONL export**: Emit one JSON object per scraped page (`--jsonl` or `--out dataset.jsonl`) for direct ingestion into HuggingFace `datasets`, MLX, PyTorch, or RAG pipelines.
 
 ## Prerequisites
 
-Before you can build and run the web scraper, you need to have the following libraries and dependencies installed on your system:
+### macOS (Homebrew)
 
-### Ubuntu
+```bash
+brew install cmake curl libxml2 pkgconf mlx mlx-lm
+```
+
+### Ubuntu / Debian
 
 ```bash
 sudo apt update
-sudo apt install libcurl4-openssl-dev nlohmann-json3-dev libjsoncpp-dev libxml2-dev pkg-config
+sudo apt install -y cmake g++ libcurl4-openssl-dev libxml2-dev pkg-config
 ```
 
-### Arch Linux
+## Building & Testing
 
 ```bash
-sudo pacman -Syu
-sudo pacman -S curl libxml2 pkgconf
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
-### CentOS
+## Usage
 
 ```bash
-sudo yum install epel-release
-sudo yum install curl-devel libxml2-devel pkgconfig
+./build/cscrape [options] <query>
 ```
 
-## Building the Project
+Options:
+- `-q, --query <text>`: Search query (or pass as positional argument)
+- `-n, --limit <count>`: Maximum search results to fetch (default: `10`)
+- `-j, --concurrency <n>`: Concurrent HTTP workers (default: `6`)
+- `-t, --timeout <sec>`: Per-request timeout in seconds (default: `15`)
+- `--lexicon <path>`: Custom path to VADER lexicon file or cache location
+- `--rank-gpu`: Re-rank results by Metal GPU query relevance
+- `--dedup-threshold <x>`: Near-duplicate cosine similarity threshold `[0..1]` (default: `0.85`)
+- `--gpu-info`: Print Apple Metal / MLX-C GPU device info and exit
+- `--llm <model>`: Synthesize cross-source patterns via `mlx-lm` (e.g., `mlx-community/Qwen2.5-3B-Instruct-4bit`)
+- `--llm-url <url>`: Override LLM endpoint URL (default: `http://127.0.0.1:8080/v1/chat/completions`)
+- `--llm-provider <p>`: Backend mode: `auto`, `mlx-server`, `mlx-cli`, `ollama`, or `openai`
+- `--llm-max-tokens <n>`: Max generation tokens (default: `768`)
+- `--mlx-cli <bin>`: Path to `mlx_lm.generate` binary (default: `mlx_lm.generate` or `$CSCRAPE_MLX_CLI`)
+- `--mlx-python <path>`: Optional Python venv interpreter containing `mlx_lm` (or `$CSCRAPE_MLX_PYTHON`)
+- `--llm-api-key <key>`: Optional bearer token (or set `CSCRAPE_LLM_API_KEY` / `OPENAI_API_KEY`)
+- `--jsonl`: Stream JSONL records + corpus summary to stdout
+- `-o, --out <file.jsonl>`: Write JSONL records + corpus summary to a file
 
-Follow the steps below to build the project:
-
-1. Clone the project repository:
-   ```bash
-   git clone https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha.git
-   cd web-scraper
-   ```
-
-2. Create a build directory and navigate to it:
-   ```bash
-   mkdir build
-   cd build
-   ```
-
-3. Generate the Makefile using CMake:
-   ```bash
-   cmake ..
-   ```
-
-4. Build the project:
-   ```bash
-   cmake --build .
-   ```
-
-## Running the Web Scraper
-
-To run the web scraper, execute the built binary:
+Examples:
 
 ```bash
-./web_scraper
+./build/cscrape --gpu-info
+./build/cscrape --limit 8 --rank-gpu --out results.jsonl "apple mlx metal"
+
+# Option A: Warm mlx_lm.server on Apple Metal GPU (recommended for repeated queries)
+mlx_lm.server --model mlx-community/Qwen2.5-3B-Instruct-4bit --port 8080
+./build/cscrape --limit 8 --rank-gpu --llm mlx-community/Qwen2.5-3B-Instruct-4bit "india renewable energy"
+
+# Option B: Direct single-shot mlx-lm CLI execution (no background server needed)
+./build/cscrape --limit 8 --rank-gpu --llm-provider mlx-cli --llm mlx-community/Qwen2.5-3B-Instruct-4bit "india renewable energy"
 ```
-
-The program will fetch search results for the query "terrorist attack in india" from DuckDuckGo, extract the text content from each website, and perform sentiment analysis on the extracted text.
-
-Please note that web scraping may violate the terms of service of some websites. Ensure you have permission to scrape the websites before using this tool on a large scale.
-
-## To-Do List
-
-- Improve error handling for web requests and parsing.
-- Implement support for fetching more search result pages.
-- Add unit tests for critical functions.
-- Implement user input for search queries.
-
-## Sample Images
-
-Below are some sample images that represent the project:
-
-1. Web Scraper in Action:
-   ![Web Scraper](https://raw.githubusercontent.com/piyushS3V3N/Project-Scrapper/master/c_scrapper/urlsection.png?token=GHSAT0AAAAAACFSWW4HSAXM4RHKROBW7VEGZGB6VGQ)
-
-2. Sentiment Analysis Results:
-   ![Sentiment Analysis](https://raw.githubusercontent.com/piyushS3V3N/Project-Scrapper/master/c_scrapper/sentimentsection.png?token=GHSAT0AAAAAACFSWW4GL4CMCQFYIHAO3WQUZGB6TYA)
-
-## Additional Notes
-
-- The web scraper will automatically download the VADER lexicon for sentiment analysis. VADER is a lexicon and rule-based sentiment analysis tool that is commonly used for social media text analysis.
-- The program uses the `std::optional` type to handle the result of sentiment analysis. This requires C++17 support. If your compiler does not support C++17, you may need to update your compiler or modify the code to use a different approach for handling optional values.
-- The web scraper is designed for educational purposes and may require modifications to be used in a production environment.
-
-Remember to be respectful when scraping websites and follow their terms of service. Unauthorized scraping may lead to legal issues or getting banned from the website.

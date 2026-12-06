@@ -1,145 +1,254 @@
 #include "web_scraping.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <curl/curl.h>
-#include <iostream>
-#include <vector>
-#include <cstring>
-#include <libxml/HTMLparser.h>
-#include <libxml/xpath.h>
+#include <memory>
+#include <mutex>
 #include <string>
-struct MemoryStruct {
-    char* memory;
-    size_t size;
+#include <thread>
+#include <vector>
+
+namespace {
+
+void ensure_curl_global_init() {
+    static std::once_flag init_flag;
+    std::call_once(init_flag, [] {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+
+struct CurlDeleter {
+    void operator()(CURL* handle) const noexcept {
+        if (handle) curl_easy_cleanup(handle);
+    }
 };
 
-static size_t WriteMemoryCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    size_t realsize = size * nmemb;
-    struct MemoryStruct* mem = static_cast<struct MemoryStruct*>(userp);
+struct CurlSlistDeleter {
+    void operator()(curl_slist* list) const noexcept {
+        if (list) curl_slist_free_all(list);
+    }
+};
 
-    mem->memory = static_cast<char*>(realloc(mem->memory, mem->size + realsize + 1));
-    if (mem->memory == nullptr) {
-        std::cerr << "Out of memory!" << std::endl;
-        return 0;
+struct CurlStringDeleter {
+    void operator()(char* str) const noexcept {
+        if (str) curl_free(str);
+    }
+};
+
+using UniqueCurl = std::unique_ptr<CURL, CurlDeleter>;
+using UniqueCurlSlist = std::unique_ptr<curl_slist, CurlSlistDeleter>;
+using UniqueCurlString = std::unique_ptr<char, CurlStringDeleter>;
+
+struct WriteBuffer {
+    std::string data;
+    std::size_t max_bytes = 2 * 1024 * 1024;
+    bool truncated = false;
+};
+
+size_t write_string_callback(void* contents, size_t size, size_t nmemb, void* userp) {
+    const size_t realsize = size * nmemb;
+    auto* buf = static_cast<WriteBuffer*>(userp);
+    if (!buf || realsize == 0) return 0;
+
+    if (buf->data.size() >= buf->max_bytes) {
+        buf->truncated = true;
+        return 0; // Abort transfer cleanly once max_bytes is reached
     }
 
-    memcpy(&(mem->memory[mem->size]), contents, realsize);
-    mem->size += realsize;
-    mem->memory[mem->size] = 0;
+    const std::size_t remaining = buf->max_bytes - buf->data.size();
+    const std::size_t to_copy = std::min<std::size_t>(realsize, remaining);
+    buf->data.append(static_cast<const char*>(contents), to_copy);
 
+    if (to_copy < realsize) {
+        buf->truncated = true;
+        return 0;
+    }
     return realsize;
 }
 
-// Function to fetch web page content using libcurl with gzip decompression
-std::string fetch_web_page_content(const std::string &url) {
-	std::string page_content;
-  CURL *curl = curl_easy_init();
+} // namespace
 
-  if (curl) {
-    struct MemoryStruct chunk;
-    chunk.memory = (char *)malloc(1);
-    chunk.size = 0;
+std::string url_encode(std::string_view value) {
+    ensure_curl_global_init();
+    UniqueCurl curl(curl_easy_init());
+    if (!curl) return std::string(value);
 
-    // Set the User-Agent and Accept-Encoding headers correctly
-    struct curl_slist *headers = nullptr;
-    headers = curl_slist_append(headers,
-                                "User-Agent: Mozilla/5.0 (Windows NT 10.0; "
-                                "Win64; x64) AppleWebKit/537.36 (KHTML, like "
-                                "Gecko) Chrome/58.0.3029.110 Safari/537.3");
-    headers = curl_slist_append(headers, "Accept-Encoding: gzip");
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    UniqueCurlString encoded(curl_easy_escape(
+        curl.get(),
+        value.data(),
+        static_cast<int>(value.size())));
+    if (!encoded) return std::string(value);
+    return std::string(encoded.get());
+}
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING,
-                     "gzip"); // Enable gzip decompression
+FetchResult fetch_url(const std::string& url, const FetchOptions& options) {
+    ensure_curl_global_init();
+    const auto start = std::chrono::steady_clock::now();
 
-    CURLcode res = curl_easy_perform(curl);
-    if (res == CURLE_OK) {
-      page_content = std::string(chunk.memory, chunk.size);
+    FetchResult result;
+    result.url = url;
+
+    UniqueCurl curl(curl_easy_init());
+    if (!curl) {
+        result.error = "Unable to initialize libcurl handle";
+        return result;
+    }
+
+    WriteBuffer buffer;
+    buffer.max_bytes = options.max_bytes;
+
+    UniqueCurlSlist headers(curl_slist_append(
+        nullptr, "Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"));
+    if (headers) {
+        headers.reset(curl_slist_append(headers.release(), "Accept-Language: en-US,en;q=0.9"));
+    }
+    if (headers) {
+        headers.reset(curl_slist_append(headers.release(), "Upgrade-Insecure-Requests: 1"));
+    }
+
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, options.user_agent.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl.get(), CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, options.max_redirects);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, options.connect_timeout_sec);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, options.total_timeout_sec);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_string_callback);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &buffer);
+
+    const CURLcode res = curl_easy_perform(curl.get());
+
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(elapsed).count();
+
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &result.http_status);
+
+    char* effective_url = nullptr;
+    if (curl_easy_getinfo(curl.get(), CURLINFO_EFFECTIVE_URL, &effective_url) == CURLE_OK && effective_url) {
+        result.final_url = effective_url;
+    }
+    char* content_type = nullptr;
+    if (curl_easy_getinfo(curl.get(), CURLINFO_CONTENT_TYPE, &content_type) == CURLE_OK && content_type) {
+        result.content_type = content_type;
+    }
+
+    if (res == CURLE_OK || (buffer.truncated && !buffer.data.empty())) {
+        result.body = std::move(buffer.data);
     } else {
-	    std::cerr << "Error: Unable to fetch page content from " << url << " - Error Code: " << res << std::endl;
+        result.error = curl_easy_strerror(res);
     }
 
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    free(chunk.memory);
-  } else {
-	  std::cerr << "Error: Unable to initialize CURL." << std::endl;
-  }
-
-  return page_content;
+    return result;
 }
 
-std::vector<std::pair<std::string, std::string>> parse_search_results(const std::string& html_content){
-	std::vector<std::pair<std::string, std::string>> results;
+FetchResult post_json(
+    const std::string& url,
+    const std::string& json_body,
+    const std::vector<std::string>& extra_headers,
+    long timeout_sec) {
+    ensure_curl_global_init();
+    const auto start = std::chrono::steady_clock::now();
 
-  htmlDocPtr doc =
-      htmlReadMemory(html_content.c_str(), html_content.size(), nullptr,
-                     nullptr, HTML_PARSE_NOWARNING | HTML_PARSE_NOERROR);
-  if (doc) {
-    xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
-    if (xpathCtx) {
-      // XPath expression to select the titles
-      xmlXPathObjectPtr xpathTitleObj = xmlXPathEvalExpression(
-          (const xmlChar *)"//a[@class='result__a']", xpathCtx);
-      if (xpathTitleObj) {
-        xmlNodeSetPtr titleNodes = xpathTitleObj->nodesetval;
-        // XPath expression to select the URLs
-        xmlXPathObjectPtr xpathUrlObj = xmlXPathEvalExpression(
-            (const xmlChar *)"//a[@class='result__url']", xpathCtx);
-        xmlNodeSetPtr urlNodes = xpathUrlObj->nodesetval;
+    FetchResult result;
+    result.url = url;
 
-        // Combine the results (title and URL)
-        for (int i = 0; i < titleNodes->nodeNr && i < urlNodes->nodeNr; ++i) {
-          xmlChar *title = xmlNodeGetContent(titleNodes->nodeTab[i]);
-          xmlChar *url = xmlNodeGetContent(urlNodes->nodeTab[i]);
-          if (title && url) {
-            results.emplace_back((const char *)title, (const char *)url);
-            xmlFree(title);
-            xmlFree(url);
-          }
-        }
-
-        xmlXPathFreeObject(xpathTitleObj);
-        xmlXPathFreeObject(xpathUrlObj);
-      }
-      xmlXPathFreeContext(xpathCtx);
+    UniqueCurl curl(curl_easy_init());
+    if (!curl) {
+        result.error = "Unable to initialize libcurl handle";
+        return result;
     }
-    xmlFreeDoc(doc);
-  }
 
-  return results;
+    WriteBuffer buffer;
+    buffer.max_bytes = 4 * 1024 * 1024;
+
+    UniqueCurlSlist headers(curl_slist_append(nullptr, "Content-Type: application/json"));
+    if (headers) {
+        headers.reset(curl_slist_append(headers.release(), "Accept: application/json"));
+    }
+    for (const auto& hdr : extra_headers) {
+        if (headers && !hdr.empty()) {
+            headers.reset(curl_slist_append(headers.release(), hdr.c_str()));
+        }
+    }
+
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, json_body.data());
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, timeout_sec);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_string_callback);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &buffer);
+
+    const CURLcode res = curl_easy_perform(curl.get());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(elapsed).count();
+
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &result.http_status);
+
+    if (res == CURLE_OK || (buffer.truncated && !buffer.data.empty())) {
+        result.body = std::move(buffer.data);
+    } else {
+        result.error = curl_easy_strerror(res);
+    }
+
+    return result;
 }
 
-std::vector<std::pair<std::string, std::string>> scrape_duckduckgo(const std::string& query) {
-    std::string url = "https://duckduckgo.com/html/?q=" + query;
-    CURL* curl = curl_easy_init();
-    std::vector<std::pair<std::string, std::string>> results;
+std::vector<FetchResult> fetch_urls_concurrent(
+    const std::vector<std::string>& urls,
+    std::size_t max_concurrency,
+    const FetchOptions& options) {
+    std::vector<FetchResult> results(urls.size());
+    if (urls.empty()) return results;
 
-    if (curl) {
-        struct MemoryStruct chunk;
-        chunk.memory = static_cast<char*>(malloc(1));
-        chunk.size = 0;
+    ensure_curl_global_init();
 
-        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, static_cast<void*>(&chunk));
+    const std::size_t worker_count = std::min<std::size_t>(
+        std::max<std::size_t>(1, max_concurrency),
+        urls.size());
 
-        CURLcode res = curl_easy_perform(curl);
-        if (res == CURLE_OK) {
-            std::string body(chunk.memory, chunk.size);
-            curl_easy_cleanup(curl);
+    std::atomic<std::size_t> next_index{0};
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
 
-            results = parse_search_results(body);
-        } else {
-            std::cerr << "Error: Unable to fetch search results for " << query << std::endl;
-        }
+    for (std::size_t w = 0; w < worker_count; ++w) {
+        workers.emplace_back([&] {
+            while (true) {
+                const std::size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= urls.size()) break;
+                results[idx] = fetch_url(urls[idx], options);
+            }
+        });
+    }
 
-        free(chunk.memory);
+    for (auto& worker : workers) {
+        worker.join();
     }
 
     return results;
 }
 
+std::vector<SearchResult> scrape_duckduckgo(
+    const std::string& query,
+    std::size_t max_results,
+    const FetchOptions& options) {
+    const std::string search_url = "https://html.duckduckgo.com/html/?q=" + url_encode(query);
+    FetchResult response = fetch_url(search_url, options);
+    if (!response.ok()) {
+        return {};
+    }
+
+    auto results = parse_search_results(response.body);
+    if (max_results > 0 && results.size() > max_results) {
+        results.resize(max_results);
+    }
+    return results;
+}

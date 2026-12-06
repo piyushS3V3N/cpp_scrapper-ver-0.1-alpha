@@ -1,86 +1,399 @@
 #include "html_parsing.h"
+
+#include <cctype>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+
 #include <libxml/HTMLparser.h>
 #include <libxml/xpath.h>
 
-std::vector<std::pair<std::string, std::string>> parse_search_results(const std::string& html_content) {
-    std::vector<std::pair<std::string, std::string>> results;
+namespace {
 
-    htmlDocPtr doc = htmlReadMemory(html_content.c_str(), html_content.size(), nullptr,
-        nullptr, HTML_PARSE_NOWARNING | HTML_PARSE_NOERROR);
-    if (doc) {
-        xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
-        if (xpathCtx) {
-            // XPath expression to select the titles
-            xmlXPathObjectPtr xpathTitleObj = xmlXPathEvalExpression(
-                (const xmlChar*)"//a[@class='result__a']", xpathCtx);
-            if (xpathTitleObj) {
-                xmlNodeSetPtr titleNodes = xpathTitleObj->nodesetval;
-                // XPath expression to select the URLs
-                xmlXPathObjectPtr xpathUrlObj = xmlXPathEvalExpression(
-                    (const xmlChar*)"//a[@class='result__url']", xpathCtx);
-                xmlNodeSetPtr urlNodes = xpathUrlObj->nodesetval;
+struct XmlDocDeleter {
+    void operator()(xmlDocPtr doc) const noexcept {
+        if (doc) xmlFreeDoc(doc);
+    }
+};
+struct XmlXPathCtxDeleter {
+    void operator()(xmlXPathContextPtr ctx) const noexcept {
+        if (ctx) xmlXPathFreeContext(ctx);
+    }
+};
+struct XmlXPathObjDeleter {
+    void operator()(xmlXPathObjectPtr obj) const noexcept {
+        if (obj) xmlXPathFreeObject(obj);
+    }
+};
+struct XmlCharDeleter {
+    void operator()(xmlChar* ptr) const noexcept {
+        if (ptr) xmlFree(ptr);
+    }
+};
 
-                // Combine the results (title and URL)
-                for (int i = 0; i < titleNodes->nodeNr && i < urlNodes->nodeNr; ++i) {
-                    xmlChar* title = xmlNodeGetContent(titleNodes->nodeTab[i]);
-                    xmlChar* url = xmlNodeGetContent(urlNodes->nodeTab[i]);
-                    if (title && url) {
-                        results.emplace_back((const char*)title, (const char*)url);
-                        xmlFree(title);
-                        xmlFree(url);
-                    }
-                }
+using UniqueXmlDoc = std::unique_ptr<xmlDoc, XmlDocDeleter>;
+using UniqueXPathCtx = std::unique_ptr<xmlXPathContext, XmlXPathCtxDeleter>;
+using UniqueXPathObj = std::unique_ptr<xmlXPathObject, XmlXPathObjDeleter>;
+using UniqueXmlChar = std::unique_ptr<xmlChar, XmlCharDeleter>;
 
-                xmlXPathFreeObject(xpathTitleObj);
-                xmlXPathFreeObject(xpathUrlObj);
+std::string normalize_whitespace(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    bool in_space = true;
+    for (unsigned char ch : input) {
+        if (std::isspace(ch)) {
+            if (!in_space) {
+                out.push_back(' ');
+                in_space = true;
             }
-            xmlXPathFreeContext(xpathCtx);
+        } else {
+            out.push_back(static_cast<char>(ch));
+            in_space = false;
         }
-        xmlFreeDoc(doc);
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+int hex_value(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string percent_decode(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            const int hi = hex_value(input[i + 1]);
+            const int lo = hex_value(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::string node_text(xmlNodePtr node) {
+    if (!node) return {};
+    UniqueXmlChar content(xmlNodeGetContent(node));
+    if (!content) return {};
+    return normalize_whitespace(reinterpret_cast<const char*>(content.get()));
+}
+
+std::string node_attr(xmlNodePtr node, const char* attr_name) {
+    if (!node) return {};
+    UniqueXmlChar prop(xmlGetProp(node, reinterpret_cast<const xmlChar*>(attr_name)));
+    if (!prop) return {};
+    return normalize_whitespace(reinterpret_cast<const char*>(prop.get()));
+}
+
+bool tag_equals(const xmlChar* name, const char* target) {
+    return name && xmlStrcasecmp(name, reinterpret_cast<const xmlChar*>(target)) == 0;
+}
+
+bool is_ignored_tag(xmlNodePtr node) {
+    if (!node || !node->name) return false;
+    static constexpr const char* kIgnoredTags[] = {
+        "head", "header", "script", "style", "noscript", "svg", "template",
+        "nav", "footer", "aside", "form"
+    };
+    for (const char* tag : kIgnoredTags) {
+        if (tag_equals(node->name, tag)) {
+            return true;
+        }
+    }
+    const std::string role = node_attr(node, "role");
+    if (role == "navigation" || role == "banner" || role == "contentinfo") {
+        return true;
+    }
+    return false;
+}
+
+void collect_text(xmlNodePtr node, std::string& out) {
+    for (xmlNodePtr cur = node; cur != nullptr; cur = cur->next) {
+        if (cur->type == XML_TEXT_NODE || cur->type == XML_CDATA_SECTION_NODE) {
+            if (cur->content) {
+                if (!out.empty() && !std::isspace(static_cast<unsigned char>(out.back()))) {
+                    out.push_back(' ');
+                }
+                out.append(reinterpret_cast<const char*>(cur->content));
+            }
+        } else if (cur->type == XML_ELEMENT_NODE) {
+            if (is_ignored_tag(cur)) {
+                continue;
+            }
+            collect_text(cur->children, out);
+        }
+    }
+}
+
+std::size_t count_words(std::string_view text) {
+    std::size_t count = 0;
+    bool in_word = false;
+    for (unsigned char ch : text) {
+        if (std::isspace(ch)) {
+            in_word = false;
+        } else if (!in_word) {
+            in_word = true;
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string eval_first_attr(xmlXPathContextPtr ctx, const char* xpath_expr, const char* attr_name) {
+    if (!ctx) return {};
+    ctx->node = nullptr;
+    UniqueXPathObj obj(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>(xpath_expr), ctx));
+    if (!obj || !obj->nodesetval || obj->nodesetval->nodeNr == 0) {
+        return {};
+    }
+    return node_attr(obj->nodesetval->nodeTab[0], attr_name);
+}
+
+std::string eval_first_text(xmlXPathContextPtr ctx, const char* xpath_expr) {
+    if (!ctx) return {};
+    ctx->node = nullptr;
+    UniqueXPathObj obj(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>(xpath_expr), ctx));
+    if (!obj || !obj->nodesetval || obj->nodesetval->nodeNr == 0) {
+        return {};
+    }
+    return node_text(obj->nodesetval->nodeTab[0]);
+}
+
+UniqueXmlDoc parse_html_doc(std::string_view html_content) {
+    if (html_content.empty() ||
+        html_content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return nullptr;
+    }
+    return UniqueXmlDoc(htmlReadMemory(
+        html_content.data(),
+        static_cast<int>(html_content.size()),
+        nullptr,
+        nullptr,
+        HTML_PARSE_NOWARNING | HTML_PARSE_NOERROR | HTML_PARSE_NONET));
+}
+
+} // namespace
+
+std::string normalize_result_url(std::string_view raw_url) {
+    std::string cleaned = normalize_whitespace(raw_url);
+    if (cleaned.empty()) {
+        return {};
+    }
+
+    if (const std::size_t uddg_pos = cleaned.find("uddg="); uddg_pos != std::string::npos) {
+        std::string_view encoded = std::string_view(cleaned).substr(uddg_pos + 5);
+        if (const std::size_t amp = encoded.find('&'); amp != std::string_view::npos) {
+            encoded = encoded.substr(0, amp);
+        }
+        cleaned = percent_decode(encoded);
+    }
+
+    if (cleaned.rfind("//", 0) == 0) {
+        cleaned.insert(0, "https:");
+    } else if (cleaned.rfind("http://", 0) != 0 && cleaned.rfind("https://", 0) != 0) {
+        cleaned.insert(0, "https://");
+    }
+    return cleaned;
+}
+
+std::vector<SearchResult> parse_search_results(std::string_view html_content) {
+    std::vector<SearchResult> results;
+    UniqueXmlDoc doc = parse_html_doc(html_content);
+    if (!doc) return results;
+
+    UniqueXPathCtx xpath_ctx(xmlXPathNewContext(doc.get()));
+    if (!xpath_ctx) return results;
+
+    UniqueXPathObj container_obj(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//div[contains(@class, 'result__body')]"),
+        xpath_ctx.get()));
+
+    if (container_obj && container_obj->nodesetval && container_obj->nodesetval->nodeNr > 0) {
+        xmlNodeSetPtr nodes = container_obj->nodesetval;
+        for (int i = 0; i < nodes->nodeNr; ++i) {
+            xpath_ctx->node = nodes->nodeTab[i];
+            UniqueXPathObj title_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>(".//a[contains(@class, 'result__a')]"),
+                xpath_ctx.get()));
+            if (!title_obj || !title_obj->nodesetval || title_obj->nodesetval->nodeNr == 0) {
+                continue;
+            }
+            xmlNodePtr title_node = title_obj->nodesetval->nodeTab[0];
+            std::string title = node_text(title_node);
+            std::string url = normalize_result_url(node_attr(title_node, "href"));
+
+            if (url.empty()) {
+                UniqueXPathObj url_obj(xmlXPathEvalExpression(
+                    reinterpret_cast<const xmlChar*>(".//a[contains(@class, 'result__url')]"),
+                    xpath_ctx.get()));
+                if (url_obj && url_obj->nodesetval && url_obj->nodesetval->nodeNr > 0) {
+                    url = normalize_result_url(node_text(url_obj->nodesetval->nodeTab[0]));
+                }
+            }
+
+            std::string snippet;
+            UniqueXPathObj snippet_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>(".//*[contains(@class, 'result__snippet')]"),
+                xpath_ctx.get()));
+            if (snippet_obj && snippet_obj->nodesetval && snippet_obj->nodesetval->nodeNr > 0) {
+                snippet = node_text(snippet_obj->nodesetval->nodeTab[0]);
+            }
+
+            if (!title.empty() && !url.empty()) {
+                results.push_back(SearchResult{std::move(title), std::move(url), std::move(snippet)});
+            }
+        }
+        return results;
+    }
+
+    xpath_ctx->node = nullptr;
+    UniqueXPathObj title_obj(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//a[contains(@class, 'result__a')]"),
+        xpath_ctx.get()));
+    UniqueXPathObj url_obj(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//a[contains(@class, 'result__url')]"),
+        xpath_ctx.get()));
+
+    if (!title_obj || !title_obj->nodesetval) return results;
+
+    xmlNodeSetPtr title_nodes = title_obj->nodesetval;
+    xmlNodeSetPtr url_nodes = url_obj ? url_obj->nodesetval : nullptr;
+
+    for (int i = 0; i < title_nodes->nodeNr; ++i) {
+        xmlNodePtr title_node = title_nodes->nodeTab[i];
+        std::string title = node_text(title_node);
+        std::string url = normalize_result_url(node_attr(title_node, "href"));
+        if (url.empty() && url_nodes && i < url_nodes->nodeNr) {
+            url = normalize_result_url(node_text(url_nodes->nodeTab[i]));
+        }
+        if (!title.empty() && !url.empty()) {
+            results.push_back(SearchResult{std::move(title), std::move(url), {}});
+        }
     }
 
     return results;
 }
 
-std::string extract_text_from_node(xmlNode* node){
+ExtractedDocument extract_document_from_html(std::string_view html_content) {
+    ExtractedDocument doc_out;
+    UniqueXmlDoc doc = parse_html_doc(html_content);
+    if (!doc) return doc_out;
 
-	std::string text;
-  xmlNode *cur_node = nullptr;
+    if (UniqueXPathCtx ctx(xmlXPathNewContext(doc.get())); ctx) {
+        doc_out.title = eval_first_text(ctx.get(), "//title");
+        if (doc_out.title.empty()) {
+            doc_out.title = eval_first_attr(ctx.get(), "//meta[@property='og:title']", "content");
+        }
+        if (doc_out.title.empty()) {
+            doc_out.title = eval_first_text(ctx.get(), "//h1");
+        }
 
-  for (cur_node = node; cur_node; cur_node = cur_node->next) {
-    if (cur_node->type == XML_TEXT_NODE) {
-      text += reinterpret_cast<const char *>(cur_node->content);
-    } else if (cur_node->type == XML_ELEMENT_NODE) {
-      if (cur_node->name &&
-          xmlStrcasecmp(cur_node->name, (const xmlChar *)"script") == 0) {
-        // Skip script tags
-        continue;
-      }
-      if (cur_node->name &&
-          xmlStrcasecmp(cur_node->name, (const xmlChar *)"style") == 0) {
-        // Skip style tags
-        continue;
-      }
-      text += extract_text_from_node(cur_node->children);
+        doc_out.description = eval_first_attr(ctx.get(), "//meta[@name='description']", "content");
+        if (doc_out.description.empty()) {
+            doc_out.description = eval_first_attr(ctx.get(), "//meta[@property='og:description']", "content");
+        }
+
+        doc_out.canonical_url = eval_first_attr(ctx.get(), "//link[@rel='canonical']", "href");
+        if (doc_out.canonical_url.empty()) {
+            doc_out.canonical_url = eval_first_attr(ctx.get(), "//meta[@property='og:url']", "content");
+        }
+
+        doc_out.site_name = eval_first_attr(ctx.get(), "//meta[@property='og:site_name']", "content");
+
+        doc_out.published_at = eval_first_attr(ctx.get(), "//meta[@property='article:published_time']", "content");
+        if (doc_out.published_at.empty()) {
+            doc_out.published_at = eval_first_attr(ctx.get(), "//meta[@name='date']", "content");
+        }
+        if (doc_out.published_at.empty()) {
+            doc_out.published_at = eval_first_attr(ctx.get(), "//time[@datetime]", "datetime");
+        }
+
+        // Headings h1..h3 (capped at 20)
+        ctx->node = nullptr;
+        if (UniqueXPathObj h_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>("//h1 | //h2 | //h3"), ctx.get()));
+            h_obj && h_obj->nodesetval) {
+            for (int i = 0; i < h_obj->nodesetval->nodeNr && doc_out.headings.size() < 20; ++i) {
+                std::string h = node_text(h_obj->nodesetval->nodeTab[i]);
+                if (!h.empty()) {
+                    doc_out.headings.push_back(std::move(h));
+                }
+            }
+        }
+
+        // Embedded JSON-LD structured data blocks (capped at 5)
+        ctx->node = nullptr;
+        if (UniqueXPathObj ld_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>("//script[@type='application/ld+json']"),
+                ctx.get()));
+            ld_obj && ld_obj->nodesetval) {
+            for (int i = 0; i < ld_obj->nodesetval->nodeNr && doc_out.json_ld_blocks.size() < 5; ++i) {
+                std::string block = node_text(ld_obj->nodesetval->nodeTab[i]);
+                if (!block.empty()) {
+                    doc_out.json_ld_blocks.push_back(std::move(block));
+                }
+            }
+        }
+
+        // Outbound HTTP(S) link count
+        ctx->node = nullptr;
+        if (UniqueXPathObj link_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>("//a[starts-with(@href, 'http')]"),
+                ctx.get()));
+            link_obj && link_obj->nodesetval) {
+            doc_out.outbound_links = static_cast<std::size_t>(link_obj->nodesetval->nodeNr);
+        }
+
+        // Prefer semantic main content container if substantial
+        static constexpr const char* kMainSelectors[] = {
+            "//main",
+            "//article",
+            "//*[@role='main']"
+        };
+        for (const char* sel : kMainSelectors) {
+            ctx->node = nullptr;
+            UniqueXPathObj main_obj(xmlXPathEvalExpression(
+                reinterpret_cast<const xmlChar*>(sel), ctx.get()));
+            if (main_obj && main_obj->nodesetval && main_obj->nodesetval->nodeNr > 0) {
+                std::string candidate_raw;
+                for (int i = 0; i < main_obj->nodesetval->nodeNr; ++i) {
+                    collect_text(main_obj->nodesetval->nodeTab[i], candidate_raw);
+                }
+                std::string candidate = normalize_whitespace(candidate_raw);
+                if (candidate.size() >= 80) {
+                    doc_out.text = std::move(candidate);
+                    break;
+                }
+            }
+        }
     }
-  }
 
-  return text;
+    if (doc_out.text.empty()) {
+        if (xmlNodePtr root = xmlDocGetRootElement(doc.get()); root != nullptr) {
+            std::string raw;
+            collect_text(root, raw);
+            doc_out.text = normalize_whitespace(raw);
+        }
+    }
+
+    doc_out.word_count = count_words(doc_out.text);
+    return doc_out;
 }
 
-std::string extract_text_from_html(const std::string& html_content) {
-    std::string text;
-    htmlDocPtr doc = htmlReadMemory(html_content.c_str(), html_content.size(), nullptr,
-        nullptr, HTML_PARSE_NOERROR | HTML_PARSE_NOBLANKS);
-    if (doc) {
-        text = extract_text_from_node(xmlDocGetRootElement(doc));
-        xmlFreeDoc(doc);
-    }
-
-    // Remove extra whitespaces and newline characters
-    text.erase(std::unique(text.begin(), text.end(),
-        [](char a, char b) { return isspace(a) && isspace(b); }), text.end());
-
-    return text;
+std::string extract_text_from_html(std::string_view html_content) {
+    return extract_document_from_html(html_content).text;
 }
-
