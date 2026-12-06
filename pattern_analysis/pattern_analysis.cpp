@@ -116,7 +116,9 @@ bool is_entity_stopword(std::string_view word) {
         "December", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
         "Saturday", "Sunday", "Read", "More", "Home", "Menu", "Skip", "Main",
         "Content", "Search", "Sign", "Login", "Privacy", "Policy", "Cookie",
-        "Cookies", "Terms", "Copyright", "Rights", "Reserved", "Jump", "Edit"
+        "Cookies", "Terms", "Copyright", "Rights", "Reserved", "Jump", "Edit",
+        "Bluesky", "Email", "Print", "Share", "Enroll", "Now", "Subscribe",
+        "Download", "Submit", "Cancel", "Close", "Open", "Next", "Previous"
     };
     return kNonEntities.find(word) != kNonEntities.end();
 }
@@ -176,7 +178,14 @@ bool is_acronym(std::string_view clean) {
     for (unsigned char c : clean) {
         if (!std::isupper(c)) return false;
     }
-    return clean != "AM" && clean != "PM" && clean != "OK" && clean != "VS";
+    static const std::unordered_set<std::string_view> kNoiseAcronyms = {
+        "AM", "PM", "OK", "VS", "BY", "CC", "ID", "UI", "UX",
+        "PDF", "JPG", "JPEG", "PNG", "GIF", "SVG", "WEBP", "JFIF",
+        "XLS", "XLSX", "DOC", "DOCX", "PPT", "CSV", "XML", "JSON",
+        "HTML", "CSS", "URL", "URI", "HTTP", "HTTPS", "RSS", "FAQ",
+        "TO", "OF", "IN", "ON", "AT", "OR", "AND", "THE", "FOR", "NO"
+    };
+    return kNoiseAcronyms.find(clean) == kNoiseAcronyms.end();
 }
 
 bool is_numeric_core(std::string_view s) {

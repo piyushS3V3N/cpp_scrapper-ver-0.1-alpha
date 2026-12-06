@@ -226,6 +226,33 @@ const char* color_for_label(std::string_view label) {
     return "\033[33m";
 }
 
+bool is_parseable_text_response(std::string_view content_type, std::string_view url) {
+    auto lower_contains = [](std::string_view hay, std::string_view needle) {
+        if (hay.size() < needle.size()) return false;
+        return std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                           [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) ==
+                                      std::tolower(static_cast<unsigned char>(b));
+                           }) != hay.end();
+    };
+
+    if (!content_type.empty()) {
+        if (lower_contains(content_type, "application/pdf") ||
+            lower_contains(content_type, "image/") ||
+            lower_contains(content_type, "audio/") ||
+            lower_contains(content_type, "video/") ||
+            lower_contains(content_type, "application/zip") ||
+            lower_contains(content_type, "application/octet-stream")) {
+            return false;
+        }
+        return lower_contains(content_type, "text/html") ||
+               lower_contains(content_type, "application/xhtml") ||
+               lower_contains(content_type, "text/plain");
+    }
+
+    return !lower_contains(url, ".pdf");
+}
+
 void print_gpu_info() {
     const auto info = metal_ml::get_device_info();
     std::cout << "MLX enabled:     " << (info.mlx_enabled ? "yes" : "no") << '\n'
@@ -352,7 +379,8 @@ int main(int argc, char* argv[]) {
         record.fetch_result = fetched_pages[idx];
         record.fetched_at_iso8601 = timestamp;
 
-        if (record.fetch_result.ok()) {
+        if (record.fetch_result.ok() &&
+            is_parseable_text_response(record.fetch_result.content_type, record.search_result.url)) {
             record.document = extract_document_from_html(record.fetch_result.body);
             doc_texts[idx] = record.document.text.empty()
                 ? record.search_result.snippet
@@ -450,6 +478,10 @@ int main(int argc, char* argv[]) {
                 std::cerr << "   \033[31mFetch Error:\033[0m HTTP " << record.fetch_result.http_status
                           << (record.fetch_result.error.empty() ? "" : (" (" + record.fetch_result.error + ")"))
                           << '\n';
+            } else if (!is_parseable_text_response(record.fetch_result.content_type, record.search_result.url)) {
+                std::cout << "   \033[90mSkipped binary/non-HTML body ("
+                          << (record.fetch_result.content_type.empty() ? "binary" : record.fetch_result.content_type)
+                          << ", " << static_cast<long>(record.fetch_result.elapsed_ms) << " ms)\033[0m\n";
             } else {
                 std::cout << "   \033[36mWords:\033[0m " << record.document.word_count
                           << " (" << static_cast<long>(record.fetch_result.elapsed_ms) << " ms)"
