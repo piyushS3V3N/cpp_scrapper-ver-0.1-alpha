@@ -24,8 +24,11 @@ struct ExtractedDocument {
     std::size_t word_count = 0;
 };
 
-/// Parses DuckDuckGo HTML search result pages into structured results.
+/// Parses DuckDuckGo HTML or Lite search result pages into structured results.
 std::vector<SearchResult> parse_search_results(std::string_view html_content);
+
+/// Parses RSS 2.0 search feed items (<item><title>,<link>,<description>) into structured results.
+std::vector<SearchResult> parse_rss_search_results(std::string_view xml_content);
 
 /// Extracts clean main-content text, metadata, headings, and JSON-LD from HTML.
 ExtractedDocument extract_document_from_html(std::string_view html_content);

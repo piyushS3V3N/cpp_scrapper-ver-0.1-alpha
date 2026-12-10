@@ -1,5 +1,6 @@
 #include "html_parsing/html_parsing.h"
 #include "llm_backend/llm_backend.h"
+#include "markdown_ui.h"
 #include "metal_ml/metal_ml.h"
 #include "ml_export.h"
 #include "pattern_analysis/pattern_analysis.h"
@@ -59,6 +60,35 @@ void test_parse_search_results() {
     const auto broken = parse_search_results(R"(<a class="result__a">Orphan Title</a>)");
     EXPECT_EQ(broken.size(), 0u);
     EXPECT_EQ(parse_search_results("").size(), 0u);
+
+    // DuckDuckGo Lite layout
+    const std::string lite_html = R"(
+        <table><tr>
+            <td><a class="result-link" href="https://example.org/lite">Lite Result</a></td>
+            <td class="result-snippet">Clean snippet text.</td>
+        </tr></table>
+    )";
+    const auto lite_res = parse_search_results(lite_html);
+    EXPECT_EQ(lite_res.size(), 1u);
+    EXPECT_EQ(lite_res[0].title, "Lite Result");
+    EXPECT_EQ(lite_res[0].url, "https://example.org/lite");
+    EXPECT_EQ(lite_res[0].snippet, "Clean snippet text.");
+
+    // RSS search fallback layout
+    const std::string rss_xml = R"(<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+            <item>
+                <title>RSS Item One</title>
+                <link>https://example.org/rss-1</link>
+                <description>RSS description body.</description>
+            </item>
+        </channel></rss>
+    )";
+    const auto rss_res = parse_rss_search_results(rss_xml);
+    EXPECT_EQ(rss_res.size(), 1u);
+    EXPECT_EQ(rss_res[0].title, "RSS Item One");
+    EXPECT_EQ(rss_res[0].url, "https://example.org/rss-1");
+    EXPECT_EQ(rss_res[0].snippet, "RSS description body.");
 }
 
 void test_extract_document() {
@@ -226,11 +256,11 @@ void test_rich_html_and_patterns() {
     EXPECT_EQ(pat.years[0], "2025");
     EXPECT_TRUE(!pat.key_sentences.empty());
 
-    CorpusDocumentInput ci1{"https://www.worldometers.info/india-outlook", doc, pat, 0.45, false, true};
+    CorpusDocumentInput ci1{"https://www.worldometers.info/india-outlook", doc, pat, 0.45, false, true, {}};
     DocumentPatterns pat2 = pat;
     pat2.domain = "india.gov.in";
     pat2.source_category = "government";
-    CorpusDocumentInput ci2{"https://www.india.gov.in/economy", doc, pat2, 0.85, false, true};
+    CorpusDocumentInput ci2{"https://www.india.gov.in/economy", doc, pat2, 0.85, false, true, {}};
 
     const CorpusPatterns corpus = synthesize_corpus_patterns({ci1, ci2});
     EXPECT_EQ(corpus.total_docs, 2u);
@@ -239,9 +269,14 @@ void test_rich_html_and_patterns() {
     EXPECT_EQ(corpus.source_breakdown.size(), 2u);
     EXPECT_TRUE(!corpus.top_entities.empty());
 
-    const std::string prompt = build_corpus_synthesis_prompt("India GDP growth", {ci1, ci2}, corpus);
+    CorpusDocumentInput ci3{"https://blocked.example.com/news", ExtractedDocument{}, pat2, std::nullopt, false, false, "HTTP 403"};
+    const std::string prompt = build_corpus_synthesis_prompt("India GDP growth", {ci1, ci2, ci3}, corpus);
     EXPECT_TRUE(prompt.find("India GDP growth") != std::string::npos);
     EXPECT_TRUE(prompt.find("worldometers.info") != std::string::npos);
+    EXPECT_TRUE(prompt.find("Reference date (UTC):") != std::string::npos);
+    EXPECT_TRUE(prompt.find("STRICT GROUNDING RULES:") != std::string::npos);
+    EXPECT_TRUE(prompt.find("### Perspectives & Framing") != std::string::npos);
+    EXPECT_TRUE(prompt.find("blocked.example.com") == std::string::npos);
 }
 
 void test_llm_response_parser() {
@@ -271,6 +306,122 @@ void test_llm_response_parser() {
     EXPECT_EQ(parse_mlx_cli_output(mlx_cli_single_sep), "Consensus reached across 4 sources.");
 }
 
+void test_markdown_ui_and_noise_stripping() {
+    const std::string wiki_html = R"(
+        <html><body><main>
+            <p>India reached 299.25 GW capacity<sup class="reference">[24]</sup> and grew 15.04 % overall (15.04% CAGR).</p>
+            <div class="navbox">Ignored Navbox Content</div>
+        </main></body></html>
+    )";
+    const ExtractedDocument doc = extract_document_from_html(wiki_html);
+    EXPECT_TRUE(doc.text.find("[24]") == std::string::npos);
+    EXPECT_TRUE(doc.text.find("Ignored Navbox") == std::string::npos);
+
+    const DocumentPatterns pat = extract_document_patterns(
+        "https://en.wikipedia.org/wiki/Energy", "India capacity", doc);
+    // "15.04 %" and "15.04%" should deduplicate into a single "15.04%" metric
+    std::size_t count_1504 = 0;
+    for (const auto& m : pat.metrics) {
+        if (m == "15.04%") ++count_1504;
+    }
+    EXPECT_EQ(count_1504, 1u);
+    EXPECT_TRUE(!pat.metric_contexts.empty());
+
+    const std::string md =
+        "# Title\n"
+        "## Section\n"
+        "| # | Source |\n"
+        "| --- | --- |\n"
+        "| [1] | **Example** `ok` |\n"
+        "- Bullet with [1] citation\n";
+    const std::string rendered_plain = markdown_ui::render_markdown_terminal(md, false);
+    EXPECT_TRUE(rendered_plain.find("┌") != std::string::npos);
+    EXPECT_TRUE(rendered_plain.find("* Bullet with [1] citation") != std::string::npos);
+    EXPECT_TRUE(rendered_plain.find("**Example**") == std::string::npos);
+
+    const std::string rendered_color = markdown_ui::render_markdown_terminal(md, true);
+    EXPECT_TRUE(rendered_color.find("\033[") != std::string::npos);
+    EXPECT_TRUE(rendered_color.find("•") != std::string::npos);
+
+    // build_markdown_report hides HTTP 403 / 0-word failures by default (OK ones only)
+    ScrapedRecord ok_rec;
+    ok_rec.rank = 1;
+    ok_rec.search_result = {"Good Page", "https://good.example.com", ""};
+    ok_rec.fetch_result.http_status = 200;
+    ok_rec.fetch_result.body = "<html>ok</html>";
+    ok_rec.document.word_count = 120;
+    ok_rec.patterns.domain = "good.example.com";
+    ok_rec.patterns.source_category = "web";
+
+    ScrapedRecord err_rec;
+    err_rec.rank = 2;
+    err_rec.search_result = {"Blocked Page", "https://blocked.example.com", ""};
+    err_rec.fetch_result.http_status = 403;
+    err_rec.patterns.domain = "blocked.example.com";
+    err_rec.patterns.source_category = "news";
+
+    CorpusPatterns cp;
+    cp.total_docs = 2;
+    cp.fetched_docs = 1;
+    cp.unique_docs = 2;
+    const std::string ok_only_md = markdown_ui::build_markdown_report(
+        "test query", "duckduckgo-html", "mlx-metal-gpu", 1.5, {ok_rec, err_rec}, cp);
+    EXPECT_TRUE(ok_only_md.find("Good Page") != std::string::npos);
+    EXPECT_TRUE(ok_only_md.find("Blocked Page") == std::string::npos);
+    EXPECT_TRUE(ok_only_md.find("HTTP 403") == std::string::npos);
+}
+
+void test_logical_pattern_extraction() {
+    ExtractedDocument doc;
+    doc.title = "Policy & Infrastructure Brief";
+
+    // Test: abbreviations ("Dr.", "U.S."), single-word proper nouns ("Bengaluru", "Parliament"),
+    // "X of Y" entities ("Election Commission of India"), prefix currency ("USD 86 billion"),
+    // attached units ("500GW"), and content beyond 12,000 tokens.
+    std::string text =
+        "Dr. Sharma briefed Parliament in Bengaluru on clean grid modernization. "
+        "The Election Commission of India reviewed electoral rolls across Karnataka and Maharashtra. "
+        "Clean investments reached USD 86 billion toward a 500GW renewable target with U.S. partners. ";
+
+    // Pad > 13,000 filler tokens to ensure we no longer truncate at 12,000 tokens.
+    for (int i = 0; i < 4500; ++i) {
+        text += "the system operates smoothly under normal conditions. ";
+    }
+    text += "In 2026, the Reserve Bank of India projected 7.4% GDP growth across Bengaluru startups.";
+    doc.text = std::move(text);
+
+    const DocumentPatterns pat = extract_document_patterns(
+        "https://economictimes.indiatimes.com/news/policy",
+        "Bengaluru GDP growth",
+        doc);
+
+    auto has_item = [](const std::vector<std::string>& v, std::string_view target) {
+        return std::find(v.begin(), v.end(), target) != v.end();
+    };
+
+    // Single-word and "X of Y" entities captured
+    EXPECT_TRUE(has_item(pat.entities, "Bengaluru"));
+    EXPECT_TRUE(has_item(pat.entities, "Parliament"));
+    EXPECT_TRUE(has_item(pat.entities, "Election Commission of India"));
+    EXPECT_TRUE(has_item(pat.entities, "Reserve Bank of India"));
+
+    // Prefix currency, attached unit, and tail-of-doc percentage captured
+    EXPECT_TRUE(has_item(pat.metrics, "USD 86 billion"));
+    EXPECT_TRUE(has_item(pat.metrics, "500 GW"));
+    EXPECT_TRUE(has_item(pat.metrics, "7.4%"));
+    EXPECT_TRUE(has_item(pat.years, "2026"));
+
+    // Abbreviation-safe sentence splitting + tail-of-doc query salience
+    bool found_dr_sharma = false;
+    bool found_tail_rbi = false;
+    for (const auto& s : pat.key_sentences) {
+        if (s.find("Dr. Sharma briefed Parliament") != std::string::npos) found_dr_sharma = true;
+        if (s.find("Reserve Bank of India projected 7.4%") != std::string::npos) found_tail_rbi = true;
+    }
+    EXPECT_TRUE(found_dr_sharma);
+    EXPECT_TRUE(found_tail_rbi);
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +433,8 @@ int main() {
     test_metal_ml_similarity();
     test_rich_html_and_patterns();
     test_llm_response_parser();
+    test_markdown_ui_and_noise_stripping();
+    test_logical_pattern_extraction();
 
     if (failures > 0) {
         std::cerr << failures << " test assertion(s) failed.\n";

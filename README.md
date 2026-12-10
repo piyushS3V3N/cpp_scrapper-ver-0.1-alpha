@@ -6,8 +6,8 @@ A modern C++20 web scraper and sentiment analysis pipeline that queries DuckDuck
 ## Features
 
 - **Concurrent fetching**: Bounded worker pool over RAII-managed `libcurl` handles with connect/total timeouts, redirect limits, size caps, and automatic decompression.
-- **Clean HTML & structured extraction**: Strips boilerplate (`nav`, `footer`, `aside`, `form`, `script`, `style`, `svg`), isolates semantic `<main>`/`<article>` content, unwraps DuckDuckGo `uddg=` redirects, and extracts metadata (`description`, `og:site_name`, `published_at`, `canonical_url`, headings, `application/ld+json` blocks).
-- **Real-world pattern synthesis**: Classifies source domains (`encyclopedia`, `government`, `academic`, `statistics`, `news`, `developer`), extracts named entities, quantitative metrics, years, and query-focused highlight sentences, and synthesizes cross-source entity consensus and source-category sentiment divergence.
+- **Resilient multi-source search & clean HTML extraction**: Queries DuckDuckGo HTML with automatic fallbacks to DuckDuckGo Lite and Bing RSS when rate-limited, strips boilerplate (`header`, `nav`, `footer`, `aside`, `sup.reference`, `.navbox`, `script`, `style`), isolates `<main>`/`<article>` content, and extracts metadata, headings, and `application/ld+json`.
+- **Contextual pattern synthesis & Markdown terminal UI**: Extracts domain categories, clean entities, contextualized quantitative metrics, and key takeaways, then renders structured Markdown (Unicode box tables, headings, inline highlights, citations, and LLM synthesis) directly in the terminal UI or exports raw `.md` reports (`--md`, `--md-out`).
 - **Apple Silicon `mlx-lm` backend (`--llm`)**: Defaults to Apple's native **`mlx-lm`** stack on Metal GPU — connecting to `mlx_lm.server` (`http://127.0.0.1:8080/v1/chat/completions`) with automatic fallback to `mlx_lm.generate` (`mlx-cli`), plus optional `ollama` / `openai` compatibility.
 - **Native Apple Metal GPU (`mlx` C++)**: Uses Homebrew `mlx` (`libmlx.dylib`) directly in C++20 for GPU L2-normalized feature embeddings and cosine similarity (`matmul`).
 - **Cached VADER sentiment**: Downloads and caches `vader_lexicon.txt` once (`$XDG_CACHE_HOME/cscrape/` or `~/.cache/cscrape/`), returning `std::optional<SentimentResult>` with compound score, mean score, matched token ratio, and label.
@@ -55,10 +55,13 @@ Options:
 - `--llm <model>`: Synthesize cross-source patterns via `mlx-lm` (e.g., `mlx-community/Qwen2.5-3B-Instruct-4bit`)
 - `--llm-url <url>`: Override LLM endpoint URL (default: `http://127.0.0.1:8080/v1/chat/completions`)
 - `--llm-provider <p>`: Backend mode: `auto`, `mlx-server`, `mlx-cli`, `ollama`, or `openai`
-- `--llm-max-tokens <n>`: Max generation tokens (default: `768`)
+- `--llm-max-tokens <n>`: Max generation tokens (default: `450`)
 - `--mlx-cli <bin>`: Path to `mlx_lm.generate` binary (default: `mlx_lm.generate` or `$CSCRAPE_MLX_CLI`)
 - `--mlx-python <path>`: Optional Python venv interpreter containing `mlx_lm` (or `$CSCRAPE_MLX_PYTHON`)
 - `--llm-api-key <key>`: Optional bearer token (or set `CSCRAPE_LLM_API_KEY` / `OPENAI_API_KEY`)
+- `--md`: Emit raw Markdown report to stdout
+- `--md-out <file.md>`: Write raw Markdown report to a `.md` file
+- `--no-color`: Disable ANSI styling in terminal Markdown UI
 - `--jsonl`: Stream JSONL records + corpus summary to stdout
 - `-o, --out <file.jsonl>`: Write JSONL records + corpus summary to a file
 

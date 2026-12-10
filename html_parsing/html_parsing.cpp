@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include <libxml/HTMLparser.h>
+#include <libxml/parser.h>
 #include <libxml/xpath.h>
 
 namespace {
@@ -101,6 +102,12 @@ bool tag_equals(const xmlChar* name, const char* target) {
     return name && xmlStrcasecmp(name, reinterpret_cast<const xmlChar*>(target)) == 0;
 }
 
+bool attr_contains(xmlNodePtr node, const char* attr_name, std::string_view substr) {
+    const std::string val = node_attr(node, attr_name);
+    if (val.empty()) return false;
+    return val.find(substr) != std::string::npos;
+}
+
 bool is_ignored_tag(xmlNodePtr node) {
     if (!node || !node->name) return false;
     static constexpr const char* kIgnoredTags[] = {
@@ -113,8 +120,22 @@ bool is_ignored_tag(xmlNodePtr node) {
         }
     }
     const std::string role = node_attr(node, "role");
-    if (role == "navigation" || role == "banner" || role == "contentinfo") {
+    if (role == "navigation" || role == "banner" || role == "contentinfo" || role == "complementary") {
         return true;
+    }
+    if (tag_equals(node->name, "sup") && attr_contains(node, "class", "reference")) {
+        return true;
+    }
+    if (attr_contains(node, "aria-hidden", "true")) {
+        return true;
+    }
+    static constexpr const char* kNoiseClasses[] = {
+        "mw-editsection", "navbox", "catlinks", "reflist", "breadcrumb", "cookie"
+    };
+    for (const char* cls : kNoiseClasses) {
+        if (attr_contains(node, "class", cls)) {
+            return true;
+        }
     }
     return false;
 }
@@ -285,6 +306,82 @@ std::vector<SearchResult> parse_search_results(std::string_view html_content) {
         }
     }
 
+    if (!results.empty()) {
+        return results;
+    }
+
+    // DuckDuckGo Lite layout: <a class="result-link" href="...">Title</a> + <td class="result-snippet">
+    xpath_ctx->node = nullptr;
+    UniqueXPathObj lite_links(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//a[contains(@class, 'result-link')]"),
+        xpath_ctx.get()));
+    UniqueXPathObj lite_snippets(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//*[contains(@class, 'result-snippet')]"),
+        xpath_ctx.get()));
+    if (lite_links && lite_links->nodesetval) {
+        xmlNodeSetPtr link_nodes = lite_links->nodesetval;
+        xmlNodeSetPtr snip_nodes = lite_snippets ? lite_snippets->nodesetval : nullptr;
+        for (int i = 0; i < link_nodes->nodeNr; ++i) {
+            xmlNodePtr link_node = link_nodes->nodeTab[i];
+            std::string title = node_text(link_node);
+            std::string url = normalize_result_url(node_attr(link_node, "href"));
+            std::string snippet = (snip_nodes && i < snip_nodes->nodeNr)
+                ? node_text(snip_nodes->nodeTab[i])
+                : std::string{};
+            if (!title.empty() && !url.empty()) {
+                results.push_back(SearchResult{std::move(title), std::move(url), std::move(snippet)});
+            }
+        }
+    }
+
+    return results;
+}
+
+std::vector<SearchResult> parse_rss_search_results(std::string_view xml_content) {
+    std::vector<SearchResult> results;
+    if (xml_content.empty() ||
+        xml_content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return results;
+    }
+
+    UniqueXmlDoc doc(xmlReadMemory(
+        xml_content.data(),
+        static_cast<int>(xml_content.size()),
+        nullptr,
+        nullptr,
+        XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_NONET | XML_PARSE_NOCDATA));
+    if (!doc) return results;
+
+    UniqueXPathCtx ctx(xmlXPathNewContext(doc.get()));
+    if (!ctx) return results;
+
+    UniqueXPathObj items(xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//item"), ctx.get()));
+    if (!items || !items->nodesetval) return results;
+
+    for (int i = 0; i < items->nodesetval->nodeNr; ++i) {
+        ctx->node = items->nodesetval->nodeTab[i];
+        std::string title;
+        std::string link;
+        std::string desc;
+
+        if (UniqueXPathObj t(xmlXPathEvalExpression(reinterpret_cast<const xmlChar*>("./title"), ctx.get()));
+            t && t->nodesetval && t->nodesetval->nodeNr > 0) {
+            title = node_text(t->nodesetval->nodeTab[0]);
+        }
+        if (UniqueXPathObj l(xmlXPathEvalExpression(reinterpret_cast<const xmlChar*>("./link"), ctx.get()));
+            l && l->nodesetval && l->nodesetval->nodeNr > 0) {
+            link = normalize_result_url(node_text(l->nodesetval->nodeTab[0]));
+        }
+        if (UniqueXPathObj d(xmlXPathEvalExpression(reinterpret_cast<const xmlChar*>("./description"), ctx.get()));
+            d && d->nodesetval && d->nodesetval->nodeNr > 0) {
+            desc = node_text(d->nodesetval->nodeTab[0]);
+        }
+
+        if (!title.empty() && !link.empty()) {
+            results.push_back(SearchResult{std::move(title), std::move(link), std::move(desc)});
+        }
+    }
     return results;
 }
 

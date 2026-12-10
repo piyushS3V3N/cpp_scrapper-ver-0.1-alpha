@@ -23,7 +23,7 @@ struct LlmConfig {
     std::string mlx_python;
     LlmProvider provider = LlmProvider::Auto;
     long timeout_sec = 120;
-    std::size_t max_tokens = 768;
+    std::size_t max_tokens = 650;
     double temperature = 0.2;
 };
 

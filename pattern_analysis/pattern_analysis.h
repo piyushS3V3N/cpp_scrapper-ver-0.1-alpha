@@ -14,6 +14,7 @@ struct DocumentPatterns {
     std::vector<std::string> schema_types;
     std::vector<std::string> entities;
     std::vector<std::string> metrics;
+    std::vector<std::string> metric_contexts;
     std::vector<std::string> years;
     std::vector<std::string> key_sentences;
 };
@@ -44,6 +45,7 @@ struct CorpusPatterns {
     std::vector<RecurringSignal> top_entities;
     std::vector<RecurringSignal> top_years;
     std::vector<std::string> notable_metrics;
+    std::vector<std::string> key_takeaways;
     std::vector<CategorySummary> source_breakdown;
 };
 
@@ -54,6 +56,7 @@ struct CorpusDocumentInput {
     std::optional<double> sentiment_compound;
     bool is_near_duplicate = false;
     bool fetch_ok = false;
+    std::string status_note;
 };
 
 /// Extracts domain, category, schema.org types, entities, numeric metrics, years,

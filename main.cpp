@@ -1,5 +1,6 @@
 #include "html_parsing/html_parsing.h"
 #include "llm_backend/llm_backend.h"
+#include "markdown_ui.h"
 #include "metal_ml/metal_ml.h"
 #include "ml_export.h"
 #include "pattern_analysis/pattern_analysis.h"
@@ -10,12 +11,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -28,8 +32,13 @@ struct CliOptions {
     bool rank_gpu = false;
     bool gpu_info = false;
     bool jsonl_stdout = false;
+    bool md_stdout = false;
+    bool show_all = false;
+    bool verbose = false;
+    bool no_color = false;
     bool show_help = false;
     std::filesystem::path output_file;
+    std::filesystem::path md_output_file;
     std::filesystem::path lexicon_path;
     LlmConfig llm;
 };
@@ -55,13 +64,18 @@ void print_usage(std::string_view prog_name) {
               << "      --rank-gpu              Re-rank results by Metal GPU query relevance\n"
               << "      --dedup-threshold <x>   Near-duplicate cosine threshold [0..1] (default: 0.85)\n"
               << "      --gpu-info              Print Apple Metal / MLX GPU info and exit\n"
-              << "      --llm <model>           Synthesize patterns via mlx-lm (e.g. mlx-community/Qwen2.5-3B-Instruct-4bit)\n"
+              << "      --llm <model>           Synthesize insights via mlx-lm (e.g. mlx-community/Qwen2.5-3B-Instruct-4bit)\n"
               << "      --llm-url <url>         LLM API URL (default: http://127.0.0.1:8080/v1/chat/completions)\n"
               << "      --llm-provider <p>      Backend: auto, mlx-server, mlx-cli, ollama, openai (default: auto)\n"
-              << "      --llm-max-tokens <n>    Max tokens for LLM synthesis (default: 768)\n"
+              << "      --llm-max-tokens <n>    Max tokens for LLM synthesis (default: 650)\n"
               << "      --mlx-cli <bin>         Path to mlx_lm.generate binary (default: mlx_lm.generate)\n"
               << "      --mlx-python <path>     Optional Python venv binary containing mlx_lm\n"
               << "      --llm-api-key <key>     Optional bearer token for OpenAI-compatible servers\n"
+              << "      --md                    Emit raw Markdown report to stdout\n"
+              << "      --md-out <file.md>      Write raw Markdown report to file\n"
+              << "      --show-all              Include failed/403/empty sources in UI output\n"
+              << "  -v, --verbose               Show detailed table columns, entities, and raw metrics\n"
+              << "      --no-color              Disable ANSI color escapes in terminal UI\n"
               << "      --jsonl                 Emit ML-ready JSONL records to stdout\n"
               << "  -o, --out <file.jsonl>      Write ML-ready JSONL records + corpus summary to file\n"
               << "  -h, --help                  Show this help message\n";
@@ -127,6 +141,14 @@ std::optional<CliOptions> parse_args(int argc, char* argv[]) {
             opts.rank_gpu = true;
         } else if (arg == "--jsonl") {
             opts.jsonl_stdout = true;
+        } else if (arg == "--md") {
+            opts.md_stdout = true;
+        } else if (arg == "--show-all") {
+            opts.show_all = true;
+        } else if (arg == "-v" || arg == "--verbose") {
+            opts.verbose = true;
+        } else if (arg == "--no-color") {
+            opts.no_color = true;
         } else if (arg == "-q" || arg == "--query") {
             const char* val = next_value(argv[i]);
             if (!val) return std::nullopt;
@@ -200,6 +222,10 @@ std::optional<CliOptions> parse_args(int argc, char* argv[]) {
             const char* val = next_value(argv[i]);
             if (!val) return std::nullopt;
             opts.llm.api_key = val;
+        } else if (arg == "--md-out") {
+            const char* val = next_value(argv[i]);
+            if (!val) return std::nullopt;
+            opts.md_output_file = val;
         } else if (arg == "-o" || arg == "--out") {
             const char* val = next_value(argv[i]);
             if (!val) return std::nullopt;
@@ -218,12 +244,6 @@ std::optional<CliOptions> parse_args(int argc, char* argv[]) {
         return std::nullopt;
     }
     return opts;
-}
-
-const char* color_for_label(std::string_view label) {
-    if (label == "positive") return "\033[32m";
-    if (label == "negative") return "\033[31m";
-    return "\033[33m";
 }
 
 bool is_parseable_text_response(std::string_view content_type, std::string_view url) {
@@ -263,60 +283,15 @@ void print_gpu_info() {
               << "Architecture:    " << (info.architecture.empty() ? "n/a" : info.architecture) << '\n';
 }
 
-void print_corpus_patterns(const CorpusPatterns& corpus) {
-    std::cout << "\033[35m=== Corpus Pattern Synthesis ===\033[0m\n"
-              << "Sources: " << corpus.fetched_docs << "/" << corpus.total_docs
-              << " fetched (" << corpus.unique_docs << " unique)\n";
-
-    if (corpus.has_sentiment) {
-        std::cout << std::fixed << std::setprecision(3)
-                  << "Stance:  " << corpus.consensus_stance
-                  << " (avg=" << corpus.avg_sentiment
-                  << ", range=[" << corpus.min_sentiment << ", " << corpus.max_sentiment
-                  << "], stddev=" << corpus.sentiment_stddev << ")\n";
+bool stdout_supports_color(const CliOptions& opts) {
+    if (opts.no_color || std::getenv("NO_COLOR") != nullptr) {
+        return false;
     }
-
-    if (!corpus.source_breakdown.empty()) {
-        std::cout << "Source Mix: ";
-        for (std::size_t i = 0; i < corpus.source_breakdown.size(); ++i) {
-            const auto& cs = corpus.source_breakdown[i];
-            if (i > 0) std::cout << " | ";
-            std::cout << cs.category << "=" << cs.doc_count;
-            if (cs.has_sentiment) {
-                std::cout << " (avg=" << std::fixed << std::setprecision(2) << cs.avg_sentiment << ")";
-            }
-        }
-        std::cout << '\n';
-    }
-
-    if (!corpus.top_entities.empty()) {
-        std::cout << "Top Entities: ";
-        for (std::size_t i = 0; i < corpus.top_entities.size() && i < 8; ++i) {
-            if (i > 0) std::cout << ", ";
-            std::cout << corpus.top_entities[i].value
-                      << " (" << corpus.top_entities[i].doc_count << " docs)";
-        }
-        std::cout << '\n';
-    }
-
-    if (!corpus.notable_metrics.empty()) {
-        std::cout << "Key Metrics:  ";
-        for (std::size_t i = 0; i < corpus.notable_metrics.size() && i < 8; ++i) {
-            if (i > 0) std::cout << ", ";
-            std::cout << corpus.notable_metrics[i];
-        }
-        std::cout << '\n';
-    }
-
-    if (!corpus.top_years.empty()) {
-        std::cout << "Timeline:     ";
-        for (std::size_t i = 0; i < corpus.top_years.size() && i < 6; ++i) {
-            if (i > 0) std::cout << ", ";
-            std::cout << corpus.top_years[i].value;
-        }
-        std::cout << '\n';
-    }
-    std::cout << '\n';
+#if defined(_WIN32)
+    return false;
+#else
+    return isatty(STDOUT_FILENO) == 1;
+#endif
 }
 
 } // namespace
@@ -353,29 +328,32 @@ int main(int argc, char* argv[]) {
     FetchOptions fetch_opts;
     fetch_opts.total_timeout_sec = opts.timeout_sec;
 
-    const auto search_results = scrape_duckduckgo(opts.query, opts.limit, fetch_opts);
-    if (search_results.empty()) {
+    const SearchResponse search_resp = gather_search_results(opts.query, opts.limit, fetch_opts);
+    if (search_resp.results.empty()) {
         std::cerr << "No search results found for \"" << opts.query << "\".\n";
+        for (const auto& diag : search_resp.diagnostics) {
+            std::cerr << "  - " << diag << '\n';
+        }
         return 1;
     }
 
     std::vector<std::string> urls;
-    urls.reserve(search_results.size());
-    for (const auto& sr : search_results) {
+    urls.reserve(search_resp.results.size());
+    for (const auto& sr : search_resp.results) {
         urls.push_back(sr.url);
     }
 
     const auto fetched_pages = fetch_urls_concurrent(urls, opts.concurrency, fetch_opts);
     const std::string timestamp = current_iso8601_utc();
 
-    std::vector<ScrapedRecord> records(search_results.size());
-    std::vector<std::string> doc_texts(search_results.size());
+    std::vector<ScrapedRecord> records(search_resp.results.size());
+    std::vector<std::string> doc_texts(search_resp.results.size());
 
-    for (std::size_t idx = 0; idx < search_results.size(); ++idx) {
+    for (std::size_t idx = 0; idx < search_resp.results.size(); ++idx) {
         ScrapedRecord& record = records[idx];
         record.query = opts.query;
         record.rank = idx + 1;
-        record.search_result = search_results[idx];
+        record.search_result = search_resp.results[idx];
         record.fetch_result = fetched_pages[idx];
         record.fetched_at_iso8601 = timestamp;
 
@@ -391,8 +369,13 @@ int main(int argc, char* argv[]) {
         } else {
             doc_texts[idx] = record.search_result.snippet;
         }
+
+        ExtractedDocument pattern_doc = record.document;
+        if (pattern_doc.text.empty() && !record.search_result.snippet.empty()) {
+            pattern_doc.text = record.search_result.snippet;
+        }
         record.patterns = extract_document_patterns(
-            record.search_result.url, opts.query, record.document);
+            record.search_result.url, opts.query, pattern_doc);
     }
 
     const auto batch_ml = metal_ml::analyze_relevance_and_duplicates(
@@ -415,6 +398,22 @@ int main(int argc, char* argv[]) {
         }
         ci.is_near_duplicate = records[idx].semantic.is_near_duplicate;
         ci.fetch_ok = records[idx].fetch_result.ok();
+        if (!records[idx].fetch_result.ok()) {
+            ci.status_note = "HTTP " + std::to_string(records[idx].fetch_result.http_status);
+            if (!records[idx].fetch_result.error.empty()) {
+                ci.status_note += " (" + records[idx].fetch_result.error + ")";
+            }
+        } else if (!is_parseable_text_response(
+                       records[idx].fetch_result.content_type,
+                       records[idx].search_result.url)) {
+            ci.status_note = "skipped non-HTML (" +
+                             (records[idx].fetch_result.content_type.empty()
+                                  ? std::string("binary")
+                                  : records[idx].fetch_result.content_type) +
+                             ")";
+        } else if (records[idx].document.word_count == 0) {
+            ci.status_note = "0 words extracted (dynamic JS or empty page)";
+        }
         corpus_inputs.push_back(std::move(ci));
     }
 
@@ -422,17 +421,18 @@ int main(int argc, char* argv[]) {
 
     LlmSynthesisResult llm_result;
     if (!opts.llm.model.empty()) {
-        if (!opts.jsonl_stdout) {
-            std::cout << "\033[35m[Synthesizing corpus patterns via LLM '" << opts.llm.model
-                      << "'...]\033[0m\n";
+        if (!opts.jsonl_stdout && !opts.md_stdout) {
+            std::cerr << "[Synthesizing insights via " << opts.llm.model << "...]\n";
         }
         llm_result = synthesize_corpus_with_llm(opts.query, corpus_inputs, corpus, opts.llm);
     }
 
     if (opts.rank_gpu) {
         std::stable_sort(records.begin(), records.end(), [](const ScrapedRecord& a, const ScrapedRecord& b) {
-            if (a.fetch_result.ok() != b.fetch_result.ok()) {
-                return a.fetch_result.ok() > b.fetch_result.ok();
+            const bool a_has_text = a.fetch_result.ok() && a.document.word_count > 0;
+            const bool b_has_text = b.fetch_result.ok() && b.document.word_count > 0;
+            if (a_has_text != b_has_text) {
+                return a_has_text > b_has_text;
             }
             return a.semantic.query_relevance > b.semantic.query_relevance;
         });
@@ -451,112 +451,58 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (!opts.jsonl_stdout) {
-        std::cout << "\033[35m[ML Backend: " << batch_ml.backend
-                  << " | Batch similarity: " << std::fixed << std::setprecision(2)
-                  << batch_ml.compute_ms << " ms]\033[0m\n\n";
-    }
-
-    for (const auto& record : records) {
-        if (opts.jsonl_stdout || file_out.is_open()) {
-            const std::string json_line = serialize_record_jsonl(record);
-            if (opts.jsonl_stdout) {
-                std::cout << json_line << '\n';
-            }
-            if (file_out.is_open()) {
-                file_out << json_line << '\n';
-            }
-        }
-
-        if (!opts.jsonl_stdout) {
-            std::cout << "\033[33m" << record.rank << ". " << record.search_result.title << "\033[0m"
-                      << " \033[90m[" << record.patterns.source_category
-                      << " · " << record.patterns.domain << "]\033[0m\n"
-                      << "   \033[36mURL:\033[0m " << record.search_result.url << '\n';
-
-            if (!record.fetch_result.ok()) {
-                std::cerr << "   \033[31mFetch Error:\033[0m HTTP " << record.fetch_result.http_status
-                          << (record.fetch_result.error.empty() ? "" : (" (" + record.fetch_result.error + ")"))
-                          << '\n';
-            } else if (!is_parseable_text_response(record.fetch_result.content_type, record.search_result.url)) {
-                std::cout << "   \033[90mSkipped binary/non-HTML body ("
-                          << (record.fetch_result.content_type.empty() ? "binary" : record.fetch_result.content_type)
-                          << ", " << static_cast<long>(record.fetch_result.elapsed_ms) << " ms)\033[0m\n";
-            } else {
-                std::cout << "   \033[36mWords:\033[0m " << record.document.word_count
-                          << " (" << static_cast<long>(record.fetch_result.elapsed_ms) << " ms)"
-                          << " | \033[36mRelevance:\033[0m " << std::fixed << std::setprecision(3)
-                          << record.semantic.query_relevance;
-                if (record.semantic.is_near_duplicate) {
-                    std::cout << " \033[31m[near-duplicate of #"
-                              << record.semantic.duplicate_of_rank << "]\033[0m";
-                }
-                std::cout << '\n';
-
-                if (record.sentiment.has_value()) {
-                    std::cout << "   \033[36mSentiment:\033[0m "
-                              << color_for_label(record.sentiment->label) << record.sentiment->label << "\033[0m"
-                              << " (compound=" << record.sentiment->compound
-                              << ", mean=" << record.sentiment->mean_score
-                              << ", matched=" << record.sentiment->matched_tokens
-                              << "/" << record.sentiment->total_tokens << ")\n";
-                } else {
-                    std::cout << "   \033[36mSentiment:\033[0m unavailable (no lexicon matches)\n";
-                }
-
-                if (!record.patterns.entities.empty()) {
-                    std::cout << "   \033[36mEntities:\033[0m ";
-                    for (std::size_t i = 0; i < record.patterns.entities.size() && i < 5; ++i) {
-                        if (i > 0) std::cout << ", ";
-                        std::cout << record.patterns.entities[i];
-                    }
-                    std::cout << '\n';
-                }
-                if (!record.patterns.metrics.empty()) {
-                    std::cout << "   \033[36mMetrics:\033[0m ";
-                    for (std::size_t i = 0; i < record.patterns.metrics.size() && i < 5; ++i) {
-                        if (i > 0) std::cout << ", ";
-                        std::cout << record.patterns.metrics[i];
-                    }
-                    std::cout << '\n';
-                }
-                if (!record.patterns.key_sentences.empty()) {
-                    std::cout << "   \033[36mHighlight:\033[0m "
-                              << record.patterns.key_sentences.front() << '\n';
-                }
-            }
-            std::cout << '\n';
-        }
-    }
-
     if (opts.jsonl_stdout || file_out.is_open()) {
+        for (const auto& record : records) {
+            const std::string json_line = serialize_record_jsonl(record);
+            if (opts.jsonl_stdout) std::cout << json_line << '\n';
+            if (file_out.is_open()) file_out << json_line << '\n';
+        }
         const std::string summary_line = serialize_corpus_summary_json(
             opts.query, corpus, opts.llm.model.empty() ? nullptr : &llm_result);
-        if (opts.jsonl_stdout) {
-            std::cout << summary_line << '\n';
+        if (opts.jsonl_stdout) std::cout << summary_line << '\n';
+        if (file_out.is_open()) file_out << summary_line << '\n';
+    }
+
+    const std::string md_report = markdown_ui::build_markdown_report(
+        opts.query,
+        search_resp.provider,
+        batch_ml.backend,
+        batch_ml.compute_ms,
+        records,
+        corpus,
+        opts.llm.model.empty() ? nullptr : &llm_result,
+        opts.show_all,
+        opts.verbose);
+
+    if (!opts.md_output_file.empty()) {
+        if (opts.md_output_file.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(opts.md_output_file.parent_path(), ec);
         }
-        if (file_out.is_open()) {
-            file_out << summary_line << '\n';
+        std::ofstream md_out(opts.md_output_file, std::ios::trunc);
+        if (!md_out.is_open()) {
+            std::cerr << "Error: Could not open Markdown output file '"
+                      << opts.md_output_file.string() << "'.\n";
+            return 1;
+        }
+        md_out << md_report;
+    }
+
+    if (opts.md_stdout) {
+        std::cout << md_report;
+    } else if (!opts.jsonl_stdout) {
+        std::cout << markdown_ui::render_markdown_terminal(md_report, stdout_supports_color(opts));
+        if (!opts.llm.model.empty() && !llm_result.ok) {
+            std::cerr << "LLM Synthesis skipped: " << llm_result.error << '\n';
         }
     }
 
-    if (!opts.jsonl_stdout) {
-        print_corpus_patterns(corpus);
-        if (!opts.llm.model.empty()) {
-            if (llm_result.ok) {
-                std::cout << "\033[35m=== LLM Pattern Synthesis (" << llm_result.provider_used
-                          << ": " << llm_result.model << ", "
-                          << static_cast<long>(llm_result.elapsed_ms) << " ms) ===\033[0m\n"
-                          << llm_result.content << "\n\n";
-            } else {
-                std::cerr << "\033[33mLLM Synthesis skipped:\033[0m " << llm_result.error << '\n';
-            }
-        }
-    }
-
-    if (file_out.is_open()) {
-        std::cout << "Saved " << records.size() << " JSONL records + corpus summary to "
+    if (file_out.is_open() && !opts.jsonl_stdout) {
+        std::cerr << "Saved " << records.size() << " JSONL records + corpus summary to "
                   << opts.output_file.string() << '\n';
+    }
+    if (!opts.md_output_file.empty() && !opts.jsonl_stdout) {
+        std::cerr << "Saved Markdown report to " << opts.md_output_file.string() << '\n';
     }
 
     return 0;

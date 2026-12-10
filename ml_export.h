@@ -117,6 +117,8 @@ inline std::string serialize_record_jsonl(const ScrapedRecord& rec) {
     append_json_string_array(oss, rec.patterns.entities);
     oss << ",\"metrics\":";
     append_json_string_array(oss, rec.patterns.metrics);
+    oss << ",\"metric_contexts\":";
+    append_json_string_array(oss, rec.patterns.metric_contexts);
     oss << ",\"years\":";
     append_json_string_array(oss, rec.patterns.years);
     oss << ",\"key_sentences\":";

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -236,19 +237,80 @@ std::vector<FetchResult> fetch_urls_concurrent(
     return results;
 }
 
+SearchResponse gather_search_results(
+    const std::string& query,
+    std::size_t max_results,
+    const FetchOptions& options) {
+    SearchResponse out;
+    const std::string encoded = url_encode(query);
+    std::unordered_set<std::string> seen_urls;
+
+    auto append_unique = [&](std::vector<SearchResult> raw) -> std::size_t {
+        std::size_t added = 0;
+        for (auto& item : raw) {
+            std::string canonical = item.url;
+            while (canonical.size() > 8 && canonical.back() == '/') {
+                canonical.pop_back();
+            }
+            if (seen_urls.insert(canonical).second) {
+                out.results.push_back(std::move(item));
+                ++added;
+                if (max_results > 0 && out.results.size() >= max_results) {
+                    break;
+                }
+            }
+        }
+        return added;
+    };
+
+    auto need_more = [&]() {
+        return max_results == 0 || out.results.size() < max_results;
+    };
+
+    // 1. Primary: DuckDuckGo HTML endpoint
+    {
+        const FetchResult resp = fetch_url("https://html.duckduckgo.com/html/?q=" + encoded, options);
+        if (resp.ok() && append_unique(parse_search_results(resp.body)) > 0) {
+            out.provider = "duckduckgo-html";
+        } else if (!resp.ok() || out.results.empty()) {
+            out.diagnostics.push_back(
+                "duckduckgo-html returned HTTP " + std::to_string(resp.http_status) +
+                (resp.error.empty() ? " (0 results)" : (" (" + resp.error + ")")));
+        }
+    }
+
+    // 2. Fallback / Supplement: DuckDuckGo Lite if empty or below max_results
+    if (out.results.empty() || need_more()) {
+        const FetchResult resp = fetch_url("https://lite.duckduckgo.com/lite/?q=" + encoded, options);
+        if (resp.ok() && append_unique(parse_search_results(resp.body)) > 0) {
+            out.provider = out.provider.empty() ? "duckduckgo-lite" : (out.provider + "+lite");
+        } else if (out.results.empty()) {
+            out.diagnostics.push_back(
+                "duckduckgo-lite returned HTTP " + std::to_string(resp.http_status) +
+                (resp.error.empty() ? " (0 results)" : (" (" + resp.error + ")")));
+        }
+    }
+
+    // 3. Fallback / Supplement: Bing Search RSS feed
+    if (out.results.empty() || need_more()) {
+        const std::string count_param = max_results > 0 ? ("&count=" + std::to_string(max_results)) : "";
+        const FetchResult resp = fetch_url(
+            "https://www.bing.com/search?q=" + encoded + "&format=rss" + count_param, options);
+        if (resp.ok() && append_unique(parse_rss_search_results(resp.body)) > 0) {
+            out.provider = out.provider.empty() ? "bing-rss" : (out.provider + "+bing-rss");
+        } else if (out.results.empty()) {
+            out.diagnostics.push_back(
+                "bing-rss returned HTTP " + std::to_string(resp.http_status) +
+                (resp.error.empty() ? " (0 results)" : (" (" + resp.error + ")")));
+        }
+    }
+
+    return out;
+}
+
 std::vector<SearchResult> scrape_duckduckgo(
     const std::string& query,
     std::size_t max_results,
     const FetchOptions& options) {
-    const std::string search_url = "https://html.duckduckgo.com/html/?q=" + url_encode(query);
-    FetchResult response = fetch_url(search_url, options);
-    if (!response.ok()) {
-        return {};
-    }
-
-    auto results = parse_search_results(response.body);
-    if (max_results > 0 && results.size() > max_results) {
-        results.resize(max_results);
-    }
-    return results;
+    return gather_search_results(query, max_results, options).results;
 }

@@ -49,7 +49,19 @@ std::vector<FetchResult> fetch_urls_concurrent(
     std::size_t max_concurrency = 6,
     const FetchOptions& options = {});
 
-/// Queries DuckDuckGo HTML endpoint and parses structured search results.
+struct SearchResponse {
+    std::string provider; // "duckduckgo-html", "duckduckgo-lite", "bing-rss"
+    std::vector<SearchResult> results;
+    std::vector<std::string> diagnostics;
+};
+
+/// Queries DuckDuckGo (with Lite and Bing RSS fallbacks on rate-limit) and deduplicates URLs.
+SearchResponse gather_search_results(
+    const std::string& query,
+    std::size_t max_results = 15,
+    const FetchOptions& options = {});
+
+/// Convenience wrapper returning structured search results.
 std::vector<SearchResult> scrape_duckduckgo(
     const std::string& query,
     std::size_t max_results = 15,

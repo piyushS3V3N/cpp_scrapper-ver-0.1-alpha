@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -286,79 +287,60 @@ std::string build_corpus_synthesis_prompt(
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(3);
 
-    oss << "Analyze the following multi-source web corpus for query: \"" << query << "\"\n\n";
-    oss << "CORPUS OVERVIEW:\n"
-        << "- Fetched sources: " << corpus.fetched_docs << "/" << corpus.total_docs
-        << " (unique non-duplicate: " << corpus.unique_docs << ")\n";
-    if (corpus.has_sentiment) {
-        oss << "- Sentiment distribution: stance=" << corpus.consensus_stance
-            << ", avg=" << corpus.avg_sentiment
-            << ", range=[" << corpus.min_sentiment << ", " << corpus.max_sentiment
-            << "], stddev=" << corpus.sentiment_stddev << "\n";
-    }
-    if (!corpus.source_breakdown.empty()) {
-        oss << "- Source breakdown: ";
-        for (std::size_t i = 0; i < corpus.source_breakdown.size(); ++i) {
-            const auto& cs = corpus.source_breakdown[i];
-            if (i > 0) oss << "; ";
-            oss << cs.category << "=" << cs.doc_count;
-            if (cs.has_sentiment) oss << " (avg_sent=" << cs.avg_sentiment << ")";
-        }
-        oss << "\n";
-    }
-    if (!corpus.top_entities.empty()) {
-        oss << "- Recurring cross-source entities: ";
-        for (std::size_t i = 0; i < corpus.top_entities.size() && i < 10; ++i) {
-            if (i > 0) oss << ", ";
-            oss << corpus.top_entities[i].value << " (" << corpus.top_entities[i].doc_count << " docs)";
-        }
-        oss << "\n";
-    }
-    if (!corpus.notable_metrics.empty()) {
-        oss << "- Extracted quantitative metrics: ";
-        for (std::size_t i = 0; i < corpus.notable_metrics.size() && i < 10; ++i) {
-            if (i > 0) oss << ", ";
-            oss << corpus.notable_metrics[i];
-        }
-        oss << "\n";
-    }
-    if (!corpus.top_years.empty()) {
-        oss << "- Prominent years: ";
-        for (std::size_t i = 0; i < corpus.top_years.size() && i < 6; ++i) {
-            if (i > 0) oss << ", ";
-            oss << corpus.top_years[i].value;
-        }
-        oss << "\n";
-    }
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t now_t = std::chrono::system_clock::to_time_t(now);
+    std::tm utc_tm{};
+#if defined(_WIN32)
+    gmtime_s(&utc_tm, &now_t);
+#else
+    gmtime_r(&now_t, &utc_tm);
+#endif
+    char date_buf[16]{};
+    std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d", &utc_tm);
 
-    oss << "\nSOURCE EVIDENCE:\n";
+    oss << "Query: \"" << query << "\" | Reference date (UTC): " << date_buf;
+    if (corpus.has_sentiment) {
+        oss << " | Overall stance: " << corpus.consensus_stance
+            << " (avg=" << corpus.avg_sentiment << ")";
+    }
+    oss << "\n\nSOURCE EVIDENCE:\n";
     std::size_t included = 0;
-    for (std::size_t i = 0; i < docs.size() && included < 8; ++i) {
+    for (std::size_t i = 0; i < docs.size() && included < 7; ++i) {
         const auto& d = docs[i];
-        if (!d.fetch_ok && d.document.description.empty()) continue;
+        if (!d.fetch_ok || d.document.word_count == 0) continue;
         if (d.is_near_duplicate) continue;
+        if (d.document.description.empty() && d.patterns.key_sentences.empty()) {
+            continue;
+        }
         ++included;
 
         oss << "[" << (i + 1) << "] " << (d.document.title.empty() ? d.url : d.document.title)
             << " (" << d.patterns.source_category << ", " << d.patterns.domain;
         if (d.sentiment_compound.has_value()) {
-            oss << ", sentiment=" << *d.sentiment_compound;
+            oss << ", sent=" << *d.sentiment_compound;
         }
         oss << ")\n";
         if (!d.document.description.empty()) {
-            oss << "  Description: " << d.document.description << "\n";
+            oss << "  Summary: " << d.document.description << "\n";
         }
         for (const auto& sent : d.patterns.key_sentences) {
             oss << "  - " << sent << "\n";
         }
     }
 
-    oss << "\nTASK:\n"
-        << "Synthesize concrete real-world patterns from the evidence above in concise bullet sections:\n"
-        << "1. Consensus & Core Facts (what independent sources agree on)\n"
-        << "2. Framing & Divergence (how government/encyclopedia/news/statistics sources differ)\n"
-        << "3. Quantitative & Temporal Trends (what key numbers and dates reveal)\n"
-        << "4. Data Gaps or Bias Risks (missing perspectives, blocked sources, or skewed coverage)\n";
+    oss << "\nSTRICT GROUNDING RULES:\n"
+        << "- End EVERY bullet with source citation(s) like [1] or [2][3]. Never repeat a fact across bullets.\n"
+        << "- Never write meta-commentary ('the corpus mentions', 'sources provide an overview'). State facts directly.\n"
+        << "- Never expand acronyms unless defined verbatim in SOURCE EVIDENCE.\n"
+        << "- Treat dates relative to " << date_buf << ".\n\n"
+        << "TASK:\n"
+        << "Write concise, high-signal Markdown directly answering what matters for \"" << query << "\":\n"
+        << "### Key Insights\n"
+        << "- Core development, policy, or fact with concrete numbers [1]\n"
+        << "(3-4 sharp one-line bullets)\n"
+        << "### Perspectives & Framing\n"
+        << "- Contrast how the cited sources differ in focus or sentiment [1][2]\n"
+        << "(1-2 sharp bullets comparing the fetched sources above)\n";
 
     return oss.str();
 }
@@ -405,7 +387,7 @@ LlmSynthesisResult synthesize_corpus_with_llm(
 
     const std::string prompt = build_corpus_synthesis_prompt(query, docs, corpus);
     const std::string system_msg =
-        "You are a factual multi-source intelligence analyst. Ground every claim strictly in the provided corpus.";
+        "You are a factual multi-source intelligence analyst. Ground every claim strictly in the provided corpus, cite [#] source numbers, and never expand acronyms or extrapolate facts not present in the evidence.";
 
     if (config.provider == LlmProvider::MlxLmCli) {
         return run_mlx_cli(system_msg, prompt, config);
