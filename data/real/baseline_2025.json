@@ -1,0 +1,14 @@
+{
+  "query": "mortality improvement AG38 VM20",
+  "captured_at": "2026-12-13T16:18:28Z",
+  "entries": [
+    {
+      "url": "/Users/piyushparashar/Project/cpp_scrapper-ver-0.1-alpha/real_data/2025_baseline/hmi-fmi-mortality-improvement-scales.pdf",
+      "title": "hmi-fmi-mortality-improvement-scales.pdf",
+      "published_at": "2025-09-10",
+      "content_hash": "4c2e8a8dae48961e",
+      "metrics": ["10 years","-10 years","15%","20%","25%","30%","35%","40%","45%","5 years"],
+      "key_sentences": ["For FMI, for the first three reserve projection year s, for all ages where HMI rates were negative, the FMI rates were adjusted to show continued deterioration in mortality, followed by a zero MI level.","valuation mortality rates were calculated by applying the recommended HMI scale for 2025 to the 2015 VBT table.","For ages over 80, HMI rates have been calculated by grading from age 80 insured mortality improvement levels to zero MI at age 85, then remaining at zero for all ages above 85.","x The FMI rates grade from the 2025 HMI level to a long -term MI assumption that is based on the average of years 10-15 of the SSA 2025 Trustees Report intermediate projected mortality assumption.","x Recent Historical Experience Impact  The desire for a methodology that weights the impact of recent historical rates of improvement with a longer -term assumption (i.e., SSA intermediate mortality projections) in determining projected improvement rates.","Individual Life Insurance Mortality Improvement Scale Recommendation  for Use with AG38/VM20","For US statutory reserves under VM20 or AG38 using the 2008 Valuation Basic Table (2008 VBT) or the 2015","The FMI rates are calculated as follows.","The average annual rates calculated as above are then manually smoothed to produce final scales by sex and age.","Considerations in developing mortality improvement factors for application with VM38 and VM20."]
+    }
+  ]
+}

@@ -5,3 +5,8 @@ build/
 *.dylib
 *.so
 CMakeUserPresets.json
+REPORT.md
+REPORT.pdf
+Report.md
+Report.pdf
+docs/

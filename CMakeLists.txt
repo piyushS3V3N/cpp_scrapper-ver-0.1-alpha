@@ -11,9 +11,34 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(CURL REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(Threads REQUIRED)
-
+find_package(ZLIB QUIET)
+option(ENABLE_WARNINGS "Enable strict compiler warnings" ON)
+option(ENABLE_SANITIZERS "Enable ASan and UBSan" ON)
+option(ENABLE_CLANG_TIDY "Enable clang-tidy during build" OFF)
 option(CSCRAPE_ENABLE_MLX "Enable Apple Metal GPU acceleration via mlx-c" ON)
 set(CSCRAPE_HAS_MLX OFF)
+
+# 1. Strict Compiler Warnings
+if(ENABLE_WARNINGS)
+    add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
+endif()
+
+# 2. Sanitizers (Address + Undefined Behavior)
+if(ENABLE_SANITIZERS)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+# 3. Static Analysis via clang-tidy
+if(ENABLE_CLANG_TIDY)
+    find_program(CLANG_TIDY_EXE NAMES clang-tidy)
+    if(CLANG_TIDY_EXE)
+        set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
+    else()
+        message(WARNING "clang-tidy requested but not found")
+    endif()
+endif()
+
 if(APPLE AND CSCRAPE_ENABLE_MLX)
     find_path(MLX_INCLUDE_DIR mlx/mlx.h
         PATHS
@@ -49,19 +74,20 @@ else()
     target_compile_options(cscrape_warnings INTERFACE -Wall -Wextra -Wpedantic)
 endif()
 
-add_subdirectory(html_parsing)
-add_subdirectory(web_scraping)
-add_subdirectory(sentiment_analysis)
-add_subdirectory(metal_ml)
-add_subdirectory(pattern_analysis)
-add_subdirectory(llm_backend)
+add_subdirectory(src/html_parsing)
+add_subdirectory(src/web_scraping)
+add_subdirectory(src/sentiment_analysis)
+add_subdirectory(src/metal_ml)
+add_subdirectory(src/pattern_analysis)
+add_subdirectory(src/llm_backend)
+add_subdirectory(src/intel)
 
-add_executable(cscrape main.cpp)
-target_include_directories(cscrape PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(cscrape src/app/main.cpp)
+target_include_directories(cscrape PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cscrape PRIVATE
     sentiment_analysis
     metal_ml
-    llm_backend
+    doc_intel
     Threads::Threads
     cscrape_warnings
 )

@@ -1,43 +1,75 @@
+#include "intel/intel_engine.h"
+#include "intel/pdf_parser.h"
+#include "intel/tabular_export.h"
 #include "html_parsing/html_parsing.h"
+#include "common/json_mini.h"
 #include "llm_backend/llm_backend.h"
-#include "markdown_ui.h"
+#include "ui/markdown_ui.h"
 #include "metal_ml/metal_ml.h"
-#include "ml_export.h"
+#include "common/ml_export.h"
 #include "pattern_analysis/pattern_analysis.h"
 #include "sentiment_analysis/sentiment_analysis.h"
 #include "web_scraping/web_scraping.h"
 
-#include <cmath>
-#include <iostream>
+#include <gtest/gtest.h>
+
+#if CSCRAPE_HAS_ZLIB
+#include <zlib.h>
+#endif
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
-int failures = 0;
-
-void expect_true(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::cerr << "FAIL (line " << line << "): " << expr << '\n';
-        ++failures;
+class TempFileGuard {
+public:
+    explicit TempFileGuard(std::filesystem::path p) : path_(std::move(p)) {}
+    ~TempFileGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
     }
-}
+    const std::filesystem::path& path() const noexcept { return path_; }
 
-#define EXPECT_TRUE(cond) expect_true((cond), #cond, __LINE__)
-#define EXPECT_EQ(a, b) expect_true(((a) == (b)), #a " == " #b, __LINE__)
+private:
+    std::filesystem::path path_;
+};
 
-void test_normalize_url() {
+TEST(HtmlParsingTest, NormalizesRedirectAndMissingSchemeUrls) {
     EXPECT_EQ(
         normalize_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=xyz"),
         "https://example.com/a?b=1");
     EXPECT_EQ(normalize_result_url("  example.org/news "), "https://example.org/news");
     EXPECT_EQ(normalize_result_url("//cdn.example.org/page"), "https://cdn.example.org/page");
+    EXPECT_EQ(normalize_result_url("http://legacy.example.org/doc"), "http://legacy.example.org/doc");
     EXPECT_EQ(normalize_result_url("   "), "");
+    // Malformed percent-encoding should pass through safely without crashing
+    EXPECT_EQ(
+        normalize_result_url("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2F%ZZ%2"),
+        "https://example.com/%ZZ%2");
+    // Disallowed schemes, fragments, relative paths, and DuckDuckGo ads must be rejected
+    EXPECT_EQ(normalize_result_url("javascript:void(0)"), "");
+    EXPECT_EQ(normalize_result_url("mailto:user@example.com"), "");
+    EXPECT_EQ(normalize_result_url("#top"), "");
+    EXPECT_EQ(normalize_result_url("/about"), "");
+    EXPECT_EQ(normalize_result_url("//duckduckgo.com/y.js?ad_domain=ads.example"), "");
+    // 'uddg=' inside a path (not a query parameter) must not hijack the URL
+    EXPECT_EQ(normalize_result_url("https://example.com/path/uddg=123"), "https://example.com/path/uddg=123");
 }
 
-void test_parse_search_results() {
+TEST(HtmlParsingTest, ParsesDuckDuckGoHtmlLiteAndRss) {
     const std::string html = R"(
         <html><body>
+            <div class="result results_links result--ad">
+                <div class="result__body">
+                    <a class="result__a" href="//duckduckgo.com/y.js?ad_domain=ad.example">Sponsored Ad</a>
+                </div>
+            </div>
             <div class="result__body">
                 <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fopenai.com%2Fresearch">OpenAI Research</a>
                 <a class="result__snippet">Latest AI research papers.</a>
@@ -49,7 +81,7 @@ void test_parse_search_results() {
     )";
 
     const auto results = parse_search_results(html);
-    EXPECT_EQ(results.size(), 2u);
+    ASSERT_EQ(results.size(), 2u);
     EXPECT_EQ(results[0].title, "OpenAI Research");
     EXPECT_EQ(results[0].url, "https://openai.com/research");
     EXPECT_EQ(results[0].snippet, "Latest AI research papers.");
@@ -58,8 +90,8 @@ void test_parse_search_results() {
 
     // Malformed / missing URL nodes must not crash
     const auto broken = parse_search_results(R"(<a class="result__a">Orphan Title</a>)");
-    EXPECT_EQ(broken.size(), 0u);
-    EXPECT_EQ(parse_search_results("").size(), 0u);
+    EXPECT_TRUE(broken.empty());
+    EXPECT_TRUE(parse_search_results("").empty());
 
     // DuckDuckGo Lite layout
     const std::string lite_html = R"(
@@ -69,12 +101,12 @@ void test_parse_search_results() {
         </tr></table>
     )";
     const auto lite_res = parse_search_results(lite_html);
-    EXPECT_EQ(lite_res.size(), 1u);
+    ASSERT_EQ(lite_res.size(), 1u);
     EXPECT_EQ(lite_res[0].title, "Lite Result");
     EXPECT_EQ(lite_res[0].url, "https://example.org/lite");
     EXPECT_EQ(lite_res[0].snippet, "Clean snippet text.");
 
-    // RSS search fallback layout
+    // RSS search fallback layout (also ensures items without link/title are skipped)
     const std::string rss_xml = R"(<?xml version="1.0" encoding="utf-8"?>
         <rss version="2.0"><channel>
             <item>
@@ -82,16 +114,21 @@ void test_parse_search_results() {
                 <link>https://example.org/rss-1</link>
                 <description>RSS description body.</description>
             </item>
+            <item>
+                <title>Missing Link Item</title>
+                <description>Should be skipped.</description>
+            </item>
         </channel></rss>
     )";
     const auto rss_res = parse_rss_search_results(rss_xml);
-    EXPECT_EQ(rss_res.size(), 1u);
+    ASSERT_EQ(rss_res.size(), 1u);
     EXPECT_EQ(rss_res[0].title, "RSS Item One");
     EXPECT_EQ(rss_res[0].url, "https://example.org/rss-1");
     EXPECT_EQ(rss_res[0].snippet, "RSS description body.");
+    EXPECT_TRUE(parse_rss_search_results("").empty());
 }
 
-void test_extract_document() {
+TEST(HtmlParsingTest, ExtractsDocumentTextMetadataAndFallbackTitle) {
     const std::string html = R"(
         <html>
             <head>
@@ -102,6 +139,10 @@ void test_extract_document() {
             <body>
                 <p>Hello</p><p>World</p>
                 <noscript>No JS</noscript>
+                <aside>Sidebar Noise</aside>
+                <iframe src="https://ads.example.com">Iframe Fallback Noise</iframe>
+                <div hidden>Hidden Attribute Noise</div>
+                <div aria-hidden="true">Hidden Screenreader Noise</div>
                 <p>Café — fast GPU inference!</p>
             </body>
         </html>
@@ -109,48 +150,134 @@ void test_extract_document() {
 
     const ExtractedDocument doc = extract_document_from_html(html);
     EXPECT_EQ(doc.title, "Apple Metal Guide");
-    EXPECT_TRUE(doc.text.find("Hello World") != std::string::npos);
-    EXPECT_TRUE(doc.text.find("ignore me") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("color: red") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("No JS") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("Café") != std::string::npos);
-    EXPECT_TRUE(doc.word_count >= 6);
+    EXPECT_NE(doc.text.find("Hello World"), std::string::npos);
+    EXPECT_EQ(doc.text.find("ignore me"), std::string::npos);
+    EXPECT_EQ(doc.text.find("color: red"), std::string::npos);
+    EXPECT_EQ(doc.text.find("No JS"), std::string::npos);
+    EXPECT_EQ(doc.text.find("Sidebar Noise"), std::string::npos);
+    EXPECT_EQ(doc.text.find("Iframe Fallback Noise"), std::string::npos);
+    EXPECT_EQ(doc.text.find("Hidden Attribute Noise"), std::string::npos);
+    EXPECT_EQ(doc.text.find("Hidden Screenreader Noise"), std::string::npos);
+    EXPECT_NE(doc.text.find("Café"), std::string::npos);
+    EXPECT_GE(doc.word_count, 6u);
+
+    const ExtractedDocument og_doc = extract_document_from_html(R"(
+        <html>
+            <head><meta property="og:title" content="OG Fallback Title"></head>
+            <body><h1>Heading Title</h1><p>Body text.</p></body>
+        </html>
+    )");
+    EXPECT_EQ(og_doc.title, "OG Fallback Title");
+
+    const ExtractedDocument h1_doc = extract_document_from_html(R"(
+        <html><body><h1>H1 Fallback Title</h1><p>Body text.</p></body></html>
+    )");
+    EXPECT_EQ(h1_doc.title, "H1 Fallback Title");
 
     const ExtractedDocument empty_doc = extract_document_from_html("");
     EXPECT_EQ(empty_doc.word_count, 0u);
-    EXPECT_EQ(empty_doc.text, "");
+    EXPECT_TRUE(empty_doc.text.empty());
 }
 
-void test_sentiment_analyzer() {
+TEST(SentimentAnalysisTest, ScoresPositiveNegativeAndNeutralText) {
     std::istringstream lexicon_data(
         "excellent\t3.2\t0.5\t[3,3]\n"
         "good\t1.9\t0.4\t[2,2]\n"
+        "okay\t0.0\t0.1\t[0,0]\n"
         "terrible\t-2.5\t0.6\t[-3,-2]\n"
         "bad\t-1.0\t0.2\t[-1,-1]\n");
 
     const auto analyzer = SentimentAnalyzer::from_stream(lexicon_data);
-    EXPECT_TRUE(analyzer.has_value());
-    EXPECT_EQ(analyzer->vocab_size(), 4u);
+    ASSERT_TRUE(analyzer.has_value());
+    EXPECT_EQ(analyzer->vocab_size(), 5u);
+    EXPECT_FALSE(analyzer->empty());
 
     const auto pos = analyzer->analyze("EXCELLENT, good work!");
-    EXPECT_TRUE(pos.has_value());
+    ASSERT_TRUE(pos.has_value());
     EXPECT_EQ(pos->matched_tokens, 2u);
     EXPECT_EQ(pos->total_tokens, 3u);
     EXPECT_EQ(pos->label, "positive");
-    EXPECT_TRUE(pos->compound > 0.5);
+    EXPECT_GT(pos->compound, 0.5);
 
     // Explicitly verify a -1.0 mean score is valid negative, NOT confused with failure
     const auto neg = analyzer->analyze("bad");
-    EXPECT_TRUE(neg.has_value());
-    EXPECT_TRUE(std::abs(neg->mean_score - (-1.0)) < 1e-6);
+    ASSERT_TRUE(neg.has_value());
+    EXPECT_NEAR(neg->mean_score, -1.0, 1e-6);
     EXPECT_EQ(neg->label, "negative");
 
+    const auto neu = analyzer->analyze("okay");
+    ASSERT_TRUE(neu.has_value());
+    EXPECT_NEAR(neu->compound, 0.0, 1e-6);
+    EXPECT_EQ(neu->label, "neutral");
+
     // Unmatched or empty text must return std::nullopt
-    EXPECT_TRUE(!analyzer->analyze("unknown words only").has_value());
-    EXPECT_TRUE(!analyzer->analyze("").has_value());
+    EXPECT_FALSE(analyzer->analyze("unknown words only").has_value());
+    EXPECT_FALSE(analyzer->analyze("").has_value());
+
+    std::istringstream empty_lexicon("");
+    EXPECT_FALSE(SentimentAnalyzer::from_stream(empty_lexicon).has_value());
 }
 
-void test_ml_export() {
+TEST(SentimentAnalysisTest, HandlesNegationHyphensAndClauseBoundaries) {
+    std::istringstream lexicon_data(
+        "good\t2.0\t0.4\t[2,2]\n"
+        "bad\t-2.0\t0.4\t[-2,-2]\n"
+        "well-being\t1.8\t0.3\t[2,2]\n"
+        "excellent\t3.0\t0.5\t[3,3]\n");
+
+    const auto analyzer = SentimentAnalyzer::from_stream(lexicon_data);
+    ASSERT_TRUE(analyzer.has_value());
+
+    const auto neg_good = analyzer->analyze("This is not good");
+    ASSERT_TRUE(neg_good.has_value());
+    EXPECT_LT(neg_good->mean_score, 0.0);
+    EXPECT_EQ(neg_good->label, "negative");
+
+    const auto neg_bad = analyzer->analyze("not bad at all");
+    ASSERT_TRUE(neg_bad.has_value());
+    EXPECT_GT(neg_bad->mean_score, 0.0);
+    EXPECT_EQ(neg_bad->label, "positive");
+
+    // Clause break ("but") must reset negation before "excellent"
+    const auto clause = analyzer->analyze("not good, but excellent");
+    ASSERT_TRUE(clause.has_value());
+    EXPECT_GT(clause->mean_score, 0.5);
+
+    // Preserves hyphenated lexicon terms
+    const auto hyphen = analyzer->analyze("Focus on well-being");
+    ASSERT_TRUE(hyphen.has_value());
+    EXPECT_EQ(hyphen->matched_tokens, 1u);
+    EXPECT_EQ(hyphen->label, "positive");
+}
+
+TEST(SentimentAnalysisTest, LoadsFromFileAndLocalCache) {
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "cscrape_gtest_vader_cache.txt";
+    TempFileGuard guard(tmp_path);
+
+    EXPECT_FALSE(SentimentAnalyzer::from_file(tmp_path).has_value());
+
+    {
+        std::ofstream out(tmp_path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "growth\t2.1\t0.3\t[2,2]\n"
+            << "crisis\t-2.4\t0.5\t[-3,-2]\n";
+    }
+
+    const auto from_disk = SentimentAnalyzer::from_file(tmp_path);
+    ASSERT_TRUE(from_disk.has_value());
+    EXPECT_EQ(from_disk->vocab_size(), 2u);
+
+    // Non-empty local cache must satisfy load_or_fetch without hitting network
+    const auto from_cache = SentimentAnalyzer::load_or_fetch(
+        tmp_path, "http://127.0.0.1:1/unreachable-lexicon.txt");
+    ASSERT_TRUE(from_cache.has_value());
+    const auto res = from_cache->analyze("Strong growth");
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->label, "positive");
+}
+
+TEST(MlExportTest, EscapesJsonAndSerializesRecordsAndCorpusSummary) {
     EXPECT_EQ(json_escape("a\"b\\c\nd\te\x01"), "a\\\"b\\\\c\\nd\\te\\u0001");
 
     ScrapedRecord rec;
@@ -165,24 +292,51 @@ void test_ml_export() {
     rec.fetched_at_iso8601 = "2026-12-06T00:00:00Z";
 
     const std::string line_null = serialize_record_jsonl(rec);
-    EXPECT_TRUE(line_null.find('\n') == std::string::npos);
-    EXPECT_TRUE(line_null.find("\"sentiment\":null") != std::string::npos);
-    EXPECT_TRUE(line_null.find("\"title\":\"Page \\\"Title\\\"\"") != std::string::npos);
+    EXPECT_EQ(line_null.find('\n'), std::string::npos);
+    EXPECT_NE(line_null.find("\"sentiment\":null"), std::string::npos);
+    EXPECT_NE(line_null.find("\"title\":\"Page \\\"Title\\\"\""), std::string::npos);
 
     rec.sentiment = SentimentResult{1.5, 0.45, 2, 5, "positive"};
     rec.ml_backend = "mlx-metal-gpu";
     rec.semantic = metal_ml::DocumentSemanticMetrics{0.75, 0.12, false, 0};
     const std::string line_sent = serialize_record_jsonl(rec);
-    EXPECT_TRUE(line_sent.find("\"label\":\"positive\"") != std::string::npos);
-    EXPECT_TRUE(line_sent.find("\"ml_metrics\":{\"backend\":\"mlx-metal-gpu\"") != std::string::npos);
+    EXPECT_NE(line_sent.find("\"label\":\"positive\""), std::string::npos);
+    EXPECT_NE(line_sent.find("\"ml_metrics\":{\"backend\":\"mlx-metal-gpu\""), std::string::npos);
+
+    CorpusPatterns corpus;
+    corpus.total_docs = 2;
+    corpus.fetched_docs = 2;
+    corpus.unique_docs = 2;
+    corpus.consensus_stance = "predominantly positive";
+    corpus.has_sentiment = true;
+    corpus.avg_sentiment = 0.42;
+    corpus.min_sentiment = 0.20;
+    corpus.max_sentiment = 0.64;
+    corpus.sentiment_stddev = 0.22;
+    corpus.top_entities.push_back(RecurringSignal{"India", 2, 5});
+    corpus.notable_metrics.push_back("7.2%");
+    corpus.source_breakdown.push_back(CategorySummary{"statistics", 2, 0.42, true});
+
+    LlmSynthesisResult llm;
+    llm.ok = true;
+    llm.provider_used = "mlx-server";
+    llm.model = "Qwen2.5-3B";
+    llm.elapsed_ms = 123.4;
+    llm.content = "Consensus summary.";
+
+    const std::string summary_json = serialize_corpus_summary_json("apple mlx", corpus, &llm);
+    EXPECT_NE(summary_json.find("\"type\":\"corpus_summary\""), std::string::npos);
+    EXPECT_NE(summary_json.find("\"sentiment_stats\":{"), std::string::npos);
+    EXPECT_NE(summary_json.find("\"llm_synthesis\":{"), std::string::npos);
+    EXPECT_NE(summary_json.find("\"content\":\"Consensus summary.\""), std::string::npos);
 }
 
-void test_metal_ml_similarity() {
+TEST(MetalMlTest, ReportsDeviceInfoAndScoresRelevanceAndDuplicates) {
     const auto info = metal_ml::get_device_info();
 #if CSCRAPE_HAS_MLX
     EXPECT_TRUE(info.mlx_enabled);
 #else
-    EXPECT_TRUE(!info.mlx_enabled);
+    EXPECT_FALSE(info.mlx_enabled);
 #endif
 
     const std::vector<std::string> docs = {
@@ -193,19 +347,30 @@ void test_metal_ml_similarity() {
     };
 
     const auto res = metal_ml::analyze_relevance_and_duplicates("apple metal gpu mlx", docs, 0.85);
-    std::cout << "ML similarity backend: " << res.backend << " (" << res.compute_ms << " ms)\n";
-    EXPECT_EQ(res.metrics.size(), 4u);
-    EXPECT_TRUE(res.metrics[0].query_relevance > res.metrics[2].query_relevance);
-    EXPECT_TRUE(!res.metrics[0].is_near_duplicate);
+    ASSERT_EQ(res.metrics.size(), 4u);
+    EXPECT_GT(res.metrics[0].query_relevance, res.metrics[2].query_relevance);
+    EXPECT_FALSE(res.metrics[0].is_near_duplicate);
     EXPECT_TRUE(res.metrics[1].is_near_duplicate);
     EXPECT_EQ(res.metrics[1].duplicate_of_rank, 1u);
-    EXPECT_TRUE(res.metrics[1].max_peer_similarity > 0.99);
-    EXPECT_TRUE(!res.metrics[2].is_near_duplicate);
-    EXPECT_TRUE(!res.metrics[3].is_near_duplicate);
-    EXPECT_TRUE(res.metrics[3].max_peer_similarity < 0.5);
+    EXPECT_GT(res.metrics[1].max_peer_similarity, 0.99);
+    EXPECT_FALSE(res.metrics[2].is_near_duplicate);
+    EXPECT_FALSE(res.metrics[3].is_near_duplicate);
+    EXPECT_LT(res.metrics[3].max_peer_similarity, 0.5);
 }
 
-void test_rich_html_and_patterns() {
+TEST(MetalMlTest, HandlesEmptyInputsAndZeroDimensionSafely) {
+    const auto empty_docs = metal_ml::analyze_relevance_and_duplicates("query", {}, 0.85);
+    EXPECT_TRUE(empty_docs.metrics.empty());
+
+    const auto zero_dim = metal_ml::analyze_relevance_and_duplicates("query", {"hello world"}, 0.85, 0);
+    EXPECT_TRUE(zero_dim.metrics.empty());
+
+    const auto blank_docs = metal_ml::analyze_relevance_and_duplicates("", {"", "   "}, 0.85);
+    ASSERT_EQ(blank_docs.metrics.size(), 2u);
+    EXPECT_FALSE(blank_docs.metrics[0].is_near_duplicate);
+}
+
+TEST(PatternAnalysisTest, ExtractsRichMetadataAndSynthesizesCorpus) {
     const std::string rich_html = R"(
         <html>
             <head>
@@ -236,25 +401,25 @@ void test_rich_html_and_patterns() {
     EXPECT_EQ(doc.site_name, "Global Stats");
     EXPECT_EQ(doc.published_at, "2025-04-12T08:00:00Z");
     EXPECT_EQ(doc.canonical_url, "https://www.worldometers.info/india-outlook");
-    EXPECT_EQ(doc.headings.size(), 1u);
+    ASSERT_EQ(doc.headings.size(), 1u);
     EXPECT_EQ(doc.headings[0], "India Economic Outlook");
     EXPECT_EQ(doc.json_ld_blocks.size(), 1u);
     EXPECT_EQ(doc.outbound_links, 2u);
-    EXPECT_TRUE(doc.text.find("Navigation Menu Ignored") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("Ignored Footer") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("Unified Payments Interface") != std::string::npos);
+    EXPECT_EQ(doc.text.find("Navigation Menu Ignored"), std::string::npos);
+    EXPECT_EQ(doc.text.find("Ignored Footer"), std::string::npos);
+    EXPECT_NE(doc.text.find("Unified Payments Interface"), std::string::npos);
 
     const DocumentPatterns pat = extract_document_patterns(
         "https://www.worldometers.info/india-outlook", "India GDP growth", doc);
     EXPECT_EQ(pat.domain, "worldometers.info");
     EXPECT_EQ(pat.source_category, "statistics");
-    EXPECT_EQ(pat.schema_types.size(), 1u);
+    ASSERT_EQ(pat.schema_types.size(), 1u);
     EXPECT_EQ(pat.schema_types[0], "NewsArticle");
-    EXPECT_TRUE(!pat.entities.empty());
-    EXPECT_TRUE(!pat.metrics.empty());
-    EXPECT_TRUE(!pat.years.empty());
+    EXPECT_FALSE(pat.entities.empty());
+    EXPECT_FALSE(pat.metrics.empty());
+    ASSERT_FALSE(pat.years.empty());
     EXPECT_EQ(pat.years[0], "2025");
-    EXPECT_TRUE(!pat.key_sentences.empty());
+    EXPECT_FALSE(pat.key_sentences.empty());
 
     CorpusDocumentInput ci1{"https://www.worldometers.info/india-outlook", doc, pat, 0.45, false, true, {}};
     DocumentPatterns pat2 = pat;
@@ -267,28 +432,112 @@ void test_rich_html_and_patterns() {
     EXPECT_EQ(corpus.fetched_docs, 2u);
     EXPECT_EQ(corpus.consensus_stance, "predominantly positive");
     EXPECT_EQ(corpus.source_breakdown.size(), 2u);
-    EXPECT_TRUE(!corpus.top_entities.empty());
+    EXPECT_FALSE(corpus.top_entities.empty());
 
     CorpusDocumentInput ci3{"https://blocked.example.com/news", ExtractedDocument{}, pat2, std::nullopt, false, false, "HTTP 403"};
     const std::string prompt = build_corpus_synthesis_prompt("India GDP growth", {ci1, ci2, ci3}, corpus);
-    EXPECT_TRUE(prompt.find("India GDP growth") != std::string::npos);
-    EXPECT_TRUE(prompt.find("worldometers.info") != std::string::npos);
-    EXPECT_TRUE(prompt.find("Reference date (UTC):") != std::string::npos);
-    EXPECT_TRUE(prompt.find("STRICT GROUNDING RULES:") != std::string::npos);
-    EXPECT_TRUE(prompt.find("### Perspectives & Framing") != std::string::npos);
-    EXPECT_TRUE(prompt.find("blocked.example.com") == std::string::npos);
+    EXPECT_NE(prompt.find("India GDP growth"), std::string::npos);
+    EXPECT_NE(prompt.find("worldometers.info"), std::string::npos);
+    EXPECT_NE(prompt.find("Reference date (UTC):"), std::string::npos);
+    EXPECT_NE(prompt.find("STRICT GROUNDING RULES:"), std::string::npos);
+    EXPECT_NE(prompt.find("### Perspectives & Framing"), std::string::npos);
+    EXPECT_EQ(prompt.find("blocked.example.com"), std::string::npos);
 }
 
-void test_llm_response_parser() {
+TEST(PatternAnalysisTest, DeduplicatesMetricsAndExtractsLogicalEntities) {
+    const std::string wiki_html = R"(
+        <html><body><main>
+            <p>India reached 299.25 GW capacity<sup class="reference">[24]</sup> and grew 15.04 % overall (15.04% CAGR).</p>
+            <div class="navbox">Ignored Navbox Content</div>
+        </main></body></html>
+    )";
+    const ExtractedDocument wiki_doc = extract_document_from_html(wiki_html);
+    EXPECT_EQ(wiki_doc.text.find("[24]"), std::string::npos);
+    EXPECT_EQ(wiki_doc.text.find("Ignored Navbox"), std::string::npos);
+
+    const DocumentPatterns wiki_pat = extract_document_patterns(
+        "https://en.wikipedia.org/wiki/Energy", "India capacity", wiki_doc);
+    const std::size_t count_1504 = static_cast<std::size_t>(std::count_if(
+        wiki_pat.metrics.begin(), wiki_pat.metrics.end(),
+        [](const std::string& m) { return m == "15.04%"; }));
+    EXPECT_EQ(count_1504, 1u);
+    EXPECT_FALSE(wiki_pat.metric_contexts.empty());
+
+    ExtractedDocument doc;
+    doc.title = "Policy & Infrastructure Brief";
+    std::string text =
+        "Dr. Sharma briefed Parliament in Bengaluru on clean grid modernization. "
+        "The Election Commission of India reviewed electoral rolls across Karnataka and Maharashtra. "
+        "Clean investments reached USD 86 billion toward a 500GW renewable target with U.S. partners. ";
+    for (int i = 0; i < 4500; ++i) {
+        text += "the system operates smoothly under normal conditions. ";
+    }
+    text += "In 2026, the Reserve Bank of India projected 7.4% GDP growth across Bengaluru startups.";
+    doc.text = std::move(text);
+
+    const DocumentPatterns pat = extract_document_patterns(
+        "https://economictimes.indiatimes.com/news/policy",
+        "Bengaluru GDP growth",
+        doc);
+
+    auto has_item = [](const std::vector<std::string>& v, std::string_view target) {
+        return std::find(v.begin(), v.end(), target) != v.end();
+    };
+
+    EXPECT_TRUE(has_item(pat.entities, "Bengaluru"));
+    EXPECT_TRUE(has_item(pat.entities, "Parliament"));
+    EXPECT_TRUE(has_item(pat.entities, "Election Commission of India"));
+    EXPECT_TRUE(has_item(pat.entities, "Reserve Bank of India"));
+    EXPECT_TRUE(has_item(pat.metrics, "USD 86 billion"));
+    EXPECT_TRUE(has_item(pat.metrics, "500 GW"));
+    EXPECT_TRUE(has_item(pat.metrics, "7.4%"));
+    EXPECT_TRUE(has_item(pat.years, "2026"));
+
+    bool found_dr_sharma = false;
+    bool found_tail_rbi = false;
+    for (const auto& s : pat.key_sentences) {
+        if (s.find("Dr. Sharma briefed Parliament") != std::string::npos) found_dr_sharma = true;
+        if (s.find("Reserve Bank of India projected 7.4%") != std::string::npos) found_tail_rbi = true;
+    }
+    EXPECT_TRUE(found_dr_sharma);
+    EXPECT_TRUE(found_tail_rbi);
+}
+
+TEST(PatternAnalysisTest, SynthesizesPolarizedAndUnavailableStances) {
+    const CorpusPatterns empty_corpus = synthesize_corpus_patterns({});
+    EXPECT_EQ(empty_corpus.total_docs, 0u);
+    EXPECT_FALSE(empty_corpus.has_sentiment);
+    EXPECT_EQ(empty_corpus.consensus_stance, "unavailable");
+
+    CorpusDocumentInput pos_doc;
+    pos_doc.url = "https://a.example.com";
+    pos_doc.fetch_ok = true;
+    pos_doc.sentiment_compound = 0.70;
+    pos_doc.patterns.source_category = "news";
+
+    CorpusDocumentInput neg_doc;
+    neg_doc.url = "https://b.example.com";
+    neg_doc.fetch_ok = true;
+    neg_doc.is_near_duplicate = true;
+    neg_doc.sentiment_compound = -0.70;
+    neg_doc.patterns.source_category = "blog";
+
+    const CorpusPatterns polarized = synthesize_corpus_patterns({pos_doc, neg_doc});
+    EXPECT_TRUE(polarized.has_sentiment);
+    EXPECT_EQ(polarized.total_docs, 2u);
+    EXPECT_EQ(polarized.unique_docs, 1u);
+    EXPECT_EQ(polarized.consensus_stance, "mixed / polarized");
+}
+
+TEST(LlmBackendTest, ParsesOllamaOpenAiAndMlxCliResponses) {
     const std::string ollama_json =
         R"({"model":"llama3.2","message":{"role":"assistant","content":"1. Consensus:\n- Growth is \"strong\" (7.2%)."},"done":true})";
     const std::string parsed_ollama = extract_llm_response_text(ollama_json);
-    EXPECT_TRUE(parsed_ollama.find("1. Consensus:\n- Growth is \"strong\"") != std::string::npos);
+    EXPECT_NE(parsed_ollama.find("1. Consensus:\n- Growth is \"strong\""), std::string::npos);
 
     const std::string openai_json =
         R"({"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"Summary line\u0021"}}]})";
-    const std::string parsed_openai = extract_llm_response_text(openai_json);
-    EXPECT_EQ(parsed_openai, "Summary line!");
+    EXPECT_EQ(extract_llm_response_text(openai_json), "Summary line!");
 
     const std::string mlx_cli_double_sep =
         "Fetching files...\n"
@@ -304,29 +553,14 @@ void test_llm_response_parser() {
         "==========\n"
         "Prompt: 100.0 tokens-per-sec\n";
     EXPECT_EQ(parse_mlx_cli_output(mlx_cli_single_sep), "Consensus reached across 4 sources.");
+
+    // Malformed / empty inputs must fail cleanly without out-of-bounds access
+    EXPECT_TRUE(extract_llm_response_text("").empty());
+    EXPECT_TRUE(extract_llm_response_text("{broken json").empty());
+    EXPECT_EQ(parse_mlx_cli_output(""), "");
 }
 
-void test_markdown_ui_and_noise_stripping() {
-    const std::string wiki_html = R"(
-        <html><body><main>
-            <p>India reached 299.25 GW capacity<sup class="reference">[24]</sup> and grew 15.04 % overall (15.04% CAGR).</p>
-            <div class="navbox">Ignored Navbox Content</div>
-        </main></body></html>
-    )";
-    const ExtractedDocument doc = extract_document_from_html(wiki_html);
-    EXPECT_TRUE(doc.text.find("[24]") == std::string::npos);
-    EXPECT_TRUE(doc.text.find("Ignored Navbox") == std::string::npos);
-
-    const DocumentPatterns pat = extract_document_patterns(
-        "https://en.wikipedia.org/wiki/Energy", "India capacity", doc);
-    // "15.04 %" and "15.04%" should deduplicate into a single "15.04%" metric
-    std::size_t count_1504 = 0;
-    for (const auto& m : pat.metrics) {
-        if (m == "15.04%") ++count_1504;
-    }
-    EXPECT_EQ(count_1504, 1u);
-    EXPECT_TRUE(!pat.metric_contexts.empty());
-
+TEST(MarkdownUiTest, RendersPlainAndColoredMarkdownAndBuildsReport) {
     const std::string md =
         "# Title\n"
         "## Section\n"
@@ -335,15 +569,14 @@ void test_markdown_ui_and_noise_stripping() {
         "| [1] | **Example** `ok` |\n"
         "- Bullet with [1] citation\n";
     const std::string rendered_plain = markdown_ui::render_markdown_terminal(md, false);
-    EXPECT_TRUE(rendered_plain.find("┌") != std::string::npos);
-    EXPECT_TRUE(rendered_plain.find("* Bullet with [1] citation") != std::string::npos);
-    EXPECT_TRUE(rendered_plain.find("**Example**") == std::string::npos);
+    EXPECT_NE(rendered_plain.find("┌"), std::string::npos);
+    EXPECT_NE(rendered_plain.find("* Bullet with [1] citation"), std::string::npos);
+    EXPECT_EQ(rendered_plain.find("**Example**"), std::string::npos);
 
     const std::string rendered_color = markdown_ui::render_markdown_terminal(md, true);
-    EXPECT_TRUE(rendered_color.find("\033[") != std::string::npos);
-    EXPECT_TRUE(rendered_color.find("•") != std::string::npos);
+    EXPECT_NE(rendered_color.find("\033["), std::string::npos);
+    EXPECT_NE(rendered_color.find("•"), std::string::npos);
 
-    // build_markdown_report hides HTTP 403 / 0-word failures by default (OK ones only)
     ScrapedRecord ok_rec;
     ok_rec.rank = 1;
     ok_rec.search_result = {"Good Page", "https://good.example.com", ""};
@@ -364,82 +597,328 @@ void test_markdown_ui_and_noise_stripping() {
     cp.total_docs = 2;
     cp.fetched_docs = 1;
     cp.unique_docs = 2;
+
     const std::string ok_only_md = markdown_ui::build_markdown_report(
         "test query", "duckduckgo-html", "mlx-metal-gpu", 1.5, {ok_rec, err_rec}, cp);
-    EXPECT_TRUE(ok_only_md.find("Good Page") != std::string::npos);
-    EXPECT_TRUE(ok_only_md.find("Blocked Page") == std::string::npos);
-    EXPECT_TRUE(ok_only_md.find("HTTP 403") == std::string::npos);
+    EXPECT_NE(ok_only_md.find("Good Page"), std::string::npos);
+    EXPECT_EQ(ok_only_md.find("Blocked Page"), std::string::npos);
+    EXPECT_EQ(ok_only_md.find("HTTP 403"), std::string::npos);
+
+    const std::string all_verbose_md = markdown_ui::build_markdown_report(
+        "test query", "duckduckgo-html", "mlx-metal-gpu", 1.5, {ok_rec, err_rec}, cp, nullptr, true, true);
+    EXPECT_NE(all_verbose_md.find("Blocked Page"), std::string::npos);
+    EXPECT_NE(all_verbose_md.find("HTTP 403"), std::string::npos);
+    EXPECT_NE(all_verbose_md.find("mlx-metal-gpu"), std::string::npos);
+
+    const std::string code_md = "```cpp\n- not a bullet\n**not bold**\n```\n";
+    const std::string rendered_code = markdown_ui::render_markdown_terminal(code_md, false);
+    EXPECT_NE(rendered_code.find("  - not a bullet"), std::string::npos);
+    EXPECT_NE(rendered_code.find("  **not bold**"), std::string::npos);
 }
 
-void test_logical_pattern_extraction() {
+TEST(JsonMiniTest, ParsesNestedObjectsArraysAndSurrogatePairs) {
+    const auto parsed = json_mini::parse(
+        R"({"ok":true,"count":3,"items":["a",null],"emoji":"\uD83D\uDE80"})");
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_NE(parsed->get("emoji"), nullptr);
+    ASSERT_NE(parsed->get("emoji")->as_string(), nullptr);
+    EXPECT_EQ(*parsed->get("emoji")->as_string(), "\xF0\x9F\x9A\x80");
+    EXPECT_FALSE(json_mini::parse("{unclosed").has_value());
+    EXPECT_FALSE(json_mini::parse("{\"a\":1} trailing").has_value());
+}
+
+TEST(PatternAnalysisTest, ExtractsJsonLdArraysNegativeMetricsAndPossessives) {
     ExtractedDocument doc;
-    doc.title = "Policy & Infrastructure Brief";
-
-    // Test: abbreviations ("Dr.", "U.S."), single-word proper nouns ("Bengaluru", "Parliament"),
-    // "X of Y" entities ("Election Commission of India"), prefix currency ("USD 86 billion"),
-    // attached units ("500GW"), and content beyond 12,000 tokens.
-    std::string text =
-        "Dr. Sharma briefed Parliament in Bengaluru on clean grid modernization. "
-        "The Election Commission of India reviewed electoral rolls across Karnataka and Maharashtra. "
-        "Clean investments reached USD 86 billion toward a 500GW renewable target with U.S. partners. ";
-
-    // Pad > 13,000 filler tokens to ensure we no longer truncate at 12,000 tokens.
-    for (int i = 0; i < 4500; ++i) {
-        text += "the system operates smoothly under normal conditions. ";
-    }
-    text += "In 2026, the Reserve Bank of India projected 7.4% GDP growth across Bengaluru startups.";
-    doc.text = std::move(text);
+    doc.json_ld_blocks.push_back(
+        R"({"@graph":[{"@type":["NewsArticle","AnalysisNewsArticle"]},{"@type":"Organization"}]})");
+    doc.text =
+        "Overview * India's inflation fell -4.5% in 2025 while Reserve Bank officials stabilized rates. "
+        "Markets welcomed India policy continuity and Reserve Bank guidance across major sectors.";
 
     const DocumentPatterns pat = extract_document_patterns(
-        "https://economictimes.indiatimes.com/news/policy",
-        "Bengaluru GDP growth",
-        doc);
+        "https://www.reuters.com/world/india", "India inflation", doc);
+    EXPECT_EQ(pat.source_category, "news");
+    ASSERT_EQ(pat.schema_types.size(), 3u);
+    EXPECT_EQ(pat.schema_types[0], "NewsArticle");
+    EXPECT_EQ(pat.schema_types[1], "AnalysisNewsArticle");
+    EXPECT_EQ(pat.schema_types[2], "Organization");
 
-    auto has_item = [](const std::vector<std::string>& v, std::string_view target) {
-        return std::find(v.begin(), v.end(), target) != v.end();
-    };
+    EXPECT_NE(std::find(pat.metrics.begin(), pat.metrics.end(), "-4.5%"), pat.metrics.end());
+    EXPECT_NE(std::find(pat.entities.begin(), pat.entities.end(), "India"), pat.entities.end());
+    EXPECT_EQ(std::find(pat.entities.begin(), pat.entities.end(), "India's"), pat.entities.end());
+    ASSERT_FALSE(pat.key_sentences.empty());
+    EXPECT_EQ(pat.key_sentences[0].rfind("Overview *", 0), std::string::npos);
+}
 
-    // Single-word and "X of Y" entities captured
-    EXPECT_TRUE(has_item(pat.entities, "Bengaluru"));
-    EXPECT_TRUE(has_item(pat.entities, "Parliament"));
-    EXPECT_TRUE(has_item(pat.entities, "Election Commission of India"));
-    EXPECT_TRUE(has_item(pat.entities, "Reserve Bank of India"));
+TEST(LlmBackendTest, IgnoresEmbeddedContentStringsAndDecodesSurrogates) {
+    const std::string nested_openai =
+        R"({"id":"1","prompt":"ignored \"content\":\"wrong\"","choices":[{"index":0,"message":{"role":"assistant","reasoning":"\"content\":\"nope\"","content":"Real answer \uD83D\uDE80"}}]})";
+    EXPECT_EQ(extract_llm_response_text(nested_openai), "Real answer \xF0\x9F\x9A\x80");
 
-    // Prefix currency, attached unit, and tail-of-doc percentage captured
-    EXPECT_TRUE(has_item(pat.metrics, "USD 86 billion"));
-    EXPECT_TRUE(has_item(pat.metrics, "500 GW"));
-    EXPECT_TRUE(has_item(pat.metrics, "7.4%"));
-    EXPECT_TRUE(has_item(pat.years, "2026"));
+    const std::string empty_choice =
+        R"({"choices":[{"index":0,"message":{"role":"assistant","content":null}}]})";
+    EXPECT_TRUE(extract_llm_response_text(empty_choice).empty());
+}
 
-    // Abbreviation-safe sentence splitting + tail-of-doc query salience
-    bool found_dr_sharma = false;
-    bool found_tail_rbi = false;
-    for (const auto& s : pat.key_sentences) {
-        if (s.find("Dr. Sharma briefed Parliament") != std::string::npos) found_dr_sharma = true;
-        if (s.find("Reserve Bank of India projected 7.4%") != std::string::npos) found_tail_rbi = true;
+TEST(WebScrapingTest, HandlesEmptyInputsSafelyWithoutNetwork) {
+    EXPECT_EQ(url_encode(""), "");
+    EXPECT_EQ(url_encode("hello world"), "hello%20world");
+    const SearchResponse blank = gather_search_results("   ", 5);
+    EXPECT_TRUE(blank.results.empty());
+    EXPECT_FALSE(blank.diagnostics.empty());
+}
+
+TEST(HtmlParsingTest, ExtractsNestedHtmlTablesCleanly) {
+    const std::string html = R"(
+        <html><body><main>
+            <table>
+                <caption>NAIC Mortality Adjustment Summary</caption>
+                <tr><th>Line</th><th>Impact</th></tr>
+                <tr>
+                    <td>Term Life</td>
+                    <td>
+                        <table>
+                            <tr><td>Age 30-45</td><td>-2.5%</td></tr>
+                        </table>
+                    </td>
+                </tr>
+            </table>
+        </main></body></html>
+    )";
+    const ExtractedDocument doc = extract_document_from_html(html);
+    ASSERT_EQ(doc.tables.size(), 2u);
+    EXPECT_EQ(doc.tables[0].caption, "NAIC Mortality Adjustment Summary");
+    ASSERT_EQ(doc.tables[0].rows.size(), 2u);
+    EXPECT_EQ(doc.tables[0].rows[0][0], "Line");
+    EXPECT_EQ(doc.tables[1].rows[0][0], "Age 30-45");
+    EXPECT_EQ(doc.tables[1].rows[0][1], "-2.5%");
+}
+
+TEST(PdfParserTest, ExtractsUncompressedAndFlateCompressedPdfText) {
+    const std::string content_stream =
+        "BT\n"
+        "/F1 12 Tf\n"
+        "72 720 Td\n"
+        "(NAIC Valuation Manual VM-20) Tj\n"
+        "0 -18 Td\n"
+        "[(Mortality) -250 (improvement) -250 (rate:) -250 (1.25%)] TJ\n"
+        "ET\n";
+
+    const std::string raw_pdf =
+        "%PDF-1.4\n"
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        "3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        "4 0 obj << /Length " + std::to_string(content_stream.size()) + " >>\n"
+        "stream\n" + content_stream + "endstream\nendobj\n"
+        "5 0 obj << /Title (NAIC Life Reserve Circular) /CreationDate (D:20260401120000Z) >> endobj\n"
+        "%%EOF\n";
+
+    intel::PdfExtractionInfo info;
+    const ExtractedDocument doc = intel::extract_document_from_pdf(raw_pdf, &info);
+    EXPECT_TRUE(info.is_pdf);
+    EXPECT_EQ(info.page_count, 1u);
+    EXPECT_EQ(doc.title, "NAIC Life Reserve Circular");
+    EXPECT_EQ(doc.published_at, "2026-04-01");
+    EXPECT_NE(doc.text.find("NAIC Valuation Manual VM-20"), std::string::npos);
+    EXPECT_NE(doc.text.find("Mortality improvement rate: 1.25%"), std::string::npos);
+
+#if CSCRAPE_HAS_ZLIB
+    uLongf comp_bound = compressBound(static_cast<uLong>(content_stream.size()));
+    std::string compressed(comp_bound, '\0');
+    ASSERT_EQ(
+        compress2(
+            reinterpret_cast<Bytef*>(compressed.data()),
+            &comp_bound,
+            reinterpret_cast<const Bytef*>(content_stream.data()),
+            static_cast<uLong>(content_stream.size()),
+            Z_DEFAULT_COMPRESSION),
+        Z_OK);
+    compressed.resize(comp_bound);
+
+    const std::string flate_pdf =
+        "%PDF-1.4\n"
+        "1 0 obj << /Type /Page >> endobj\n"
+        "2 0 obj << /Filter /FlateDecode /Length " + std::to_string(compressed.size()) + " >>\n"
+        "stream\n" + compressed + "\nendstream\nendobj\n%%EOF\n";
+
+    intel::PdfExtractionInfo flate_info;
+    const ExtractedDocument flate_doc = intel::extract_document_from_pdf(flate_pdf, &flate_info);
+    EXPECT_EQ(flate_info.streams_decompressed, 1u);
+    EXPECT_NE(flate_doc.text.find("Mortality improvement rate: 1.25%"), std::string::npos);
+#endif
+
+    const std::filesystem::path pdf_path =
+        std::filesystem::temp_directory_path() / "cscrape_gtest_filing.pdf";
+    TempFileGuard pdf_guard(pdf_path);
+    {
+        std::ofstream pdf_ofs(pdf_path, std::ios::binary | std::ios::trunc);
+        pdf_ofs.write(raw_pdf.data(), static_cast<std::streamsize>(raw_pdf.size()));
     }
-    EXPECT_TRUE(found_dr_sharma);
-    EXPECT_TRUE(found_tail_rbi);
+    const ExtractedDocument file_doc = intel::extract_document_from_pdf_file(pdf_path);
+    EXPECT_NE(file_doc.text.find("NAIC Valuation Manual VM-20"), std::string::npos);
+}
+
+TEST(IntelEngineTest, PrefiltersHighVolumeDocsVerifiesQuotesAndDetectsDiffs) {
+    ExtractedDocument doc1;
+    doc1.title = "IRDAI Solvency Circular 2026";
+    doc1.published_at = "2026-03-15";
+    for (int i = 0; i < 40; ++i) {
+        doc1.text += "Routine administrative filing governance notice regarding document submission schedules. ";
+    }
+    doc1.text += "Effective 2026-04-01, IRDAI revised minimum solvency margin for Life insurers by +50 bps to 150%. ";
+
+    DocumentPatterns pat1 = extract_document_patterns(
+        "https://irdai.gov.in/circular-2026", "solvency margin", doc1);
+    CorpusDocumentInput ci1{"https://irdai.gov.in/circular-2026", doc1, pat1, 0.1, false, true, {}};
+
+    intel::PrefilterStats stats;
+    const auto chunks = intel::prefilter_intel_chunks(
+        {ci1}, {"solvency|150%"}, 3, 400, &stats);
+    ASSERT_FALSE(chunks.empty());
+    EXPECT_GT(stats.reduction_pct, 30.0);
+    EXPECT_NE(chunks[0].text.find("150%"), std::string::npos);
+
+    const std::string prompt = intel::build_intel_extraction_prompt("solvency", chunks, {});
+    EXPECT_NE(prompt.find("verbatim_quote"), std::string::npos);
+    EXPECT_NE(prompt.find("https://irdai.gov.in/circular-2026"), std::string::npos);
+
+    const std::string llm_json = R"({
+        "findings": [
+            {
+                "key_date": "2026-04-01",
+                "issuer": "IRDAI",
+                "domain": "Life / Mortality",
+                "topic": "Capital / Reserves",
+                "quantitative_impact": "+50 bps to 150%",
+                "change_status": "UPDATED",
+                "verbatim_quote": "IRDAI revised minimum solvency margin for Life insurers by +50 bps to 150%.",
+                "source_title": "Wrong Title From Model",
+                "publication_date": "1999-01-01",
+                "source_url": "https://irdai.gov.in/circular-2026"
+            },
+            {
+                "key_date": "2026-04-01",
+                "issuer": "IRDAI",
+                "domain": "Life / Mortality",
+                "topic": "Mortality",
+                "quantitative_impact": "99% hallucinated",
+                "change_status": "NEW",
+                "verbatim_quote": "This sentence does not exist anywhere in the filing.",
+                "source_title": "Fake",
+                "publication_date": "2026-01-01",
+                "source_url": "https://irdai.gov.in/circular-2026"
+            }
+        ],
+        "change_alerts": []
+    })";
+
+    std::vector<intel::ExtractedFinding> parsed_findings;
+    std::vector<intel::ChangeAlert> parsed_alerts;
+    ASSERT_TRUE(intel::parse_and_verify_intel_json(
+        llm_json, {ci1}, parsed_findings, parsed_alerts));
+    ASSERT_EQ(parsed_findings.size(), 2u);
+    EXPECT_TRUE(parsed_findings[0].quote_verified);
+    EXPECT_EQ(parsed_findings[0].source_title, "IRDAI Solvency Circular 2026");
+    EXPECT_EQ(parsed_findings[0].publication_date, "2026-03-15");
+    EXPECT_FALSE(parsed_findings[1].quote_verified);
+
+    ExtractedDocument doc1_q1 = doc1;
+    doc1_q1.text = "Effective 2026-01-01, IRDAI set minimum solvency margin for Life insurers at 145%.";
+    DocumentPatterns pat1_q1 = extract_document_patterns(
+        "https://irdai.gov.in/circular-2026", "solvency margin", doc1_q1);
+    CorpusDocumentInput ci1_q1{"https://irdai.gov.in/circular-2026", doc1_q1, pat1_q1, 0.0, false, true, {}};
+
+    const std::filesystem::path snap_path =
+        std::filesystem::temp_directory_path() / "cscrape_gtest_snapshot.json";
+    TempFileGuard snap_guard(snap_path);
+
+    const auto q1_snap = intel::build_corpus_snapshot("solvency", "2026-01-01T00:00:00Z", {ci1_q1});
+    ASSERT_TRUE(intel::save_snapshot_json(q1_snap, snap_path));
+    const auto loaded_snap = intel::load_snapshot_json(snap_path);
+    ASSERT_TRUE(loaded_snap.has_value());
+
+    const auto q2_snap = intel::build_corpus_snapshot("solvency", "2026-04-01T00:00:00Z", {ci1});
+    const auto diffs = intel::compute_corpus_diffs(*loaded_snap, q2_snap);
+    ASSERT_EQ(diffs.size(), 1u);
+    EXPECT_EQ(diffs[0].status, "UPDATED");
+
+    std::vector<intel::ExtractedFinding> det_findings;
+    std::vector<intel::ChangeAlert> det_alerts;
+    intel::extract_deterministic_intel_findings(
+        {ci1}, chunks, diffs, det_findings, det_alerts);
+    EXPECT_FALSE(det_findings.empty());
+    ASSERT_EQ(det_alerts.size(), 1u);
+    EXPECT_EQ(det_alerts[0].severity, "HIGH");
+    EXPECT_TRUE(det_alerts[0].quote_verified);
+}
+
+TEST(TabularExportTest, WritesValidCsvAndMultiSheetXlsxWorkbook) {
+    intel::IntelReport report;
+    report.prefilter.total_input_bytes = 5000;
+    report.prefilter.selected_bytes = 900;
+    report.prefilter.total_chunks = 10;
+    report.prefilter.selected_chunks = 2;
+    report.prefilter.reduction_pct = 82.0;
+
+    intel::ExtractedFinding f;
+    f.key_date = "2026-04-01";
+    f.issuer = "NAIC";
+    f.domain = "Life / Mortality";
+    f.topic = "Mortality Improvement";
+    f.quantitative_impact = "-1.25% improvement";
+    f.change_status = "UPDATED";
+    f.quote_verified = true;
+    f.verbatim_quote = "Mortality, \"table\" adjustment of -1.25% applies.";
+    f.source_title = "NAIC VM-20 Update";
+    f.publication_date = "2026-03-20";
+    f.source_url = "https://content.naic.org/vm20";
+    report.findings.push_back(f);
+
+    intel::ChangeAlert al;
+    al.severity = "HIGH";
+    al.category = "Mortality Table";
+    al.summary = "Updated mortality improvement scale";
+    al.previous_value = "-1.00%";
+    al.current_value = "-1.25%";
+    al.quote_verified = true;
+    al.verbatim_quote = f.verbatim_quote;
+    al.source_title = f.source_title;
+    al.source_url = f.source_url;
+    report.change_alerts.push_back(al);
+
+    const std::string csv = intel::serialize_findings_csv(report.findings);
+    EXPECT_NE(csv.find("Key Date,Issuer,Domain,Topic"), std::string::npos);
+    EXPECT_NE(csv.find("\"Mortality, \"\"table\"\" adjustment of -1.25% applies.\""), std::string::npos);
+    EXPECT_NE(csv.find("VERIFIED"), std::string::npos);
+
+    const std::string alerts_csv = intel::serialize_change_alerts_csv(report.change_alerts);
+    EXPECT_NE(alerts_csv.find("Severity,Category,Summary"), std::string::npos);
+    EXPECT_NE(alerts_csv.find("Mortality Table"), std::string::npos);
+
+    const std::filesystem::path xlsx_path =
+        std::filesystem::temp_directory_path() / "cscrape_gtest_intel.xlsx";
+    TempFileGuard xlsx_guard(xlsx_path);
+
+    ScrapedRecord rec;
+    rec.rank = 1;
+    rec.search_result = {"NAIC VM-20 Update", "https://content.naic.org/vm20", ""};
+    rec.fetch_result.http_status = 200;
+    rec.document.word_count = 400;
+    rec.patterns.source_category = "government";
+
+    ASSERT_TRUE(intel::write_intel_xlsx_file(
+        "NAIC mortality", report, {rec}, xlsx_path));
+    ASSERT_TRUE(std::filesystem::exists(xlsx_path));
+    EXPECT_GT(std::filesystem::file_size(xlsx_path), 1000u);
+
+    std::ifstream ifs(xlsx_path, std::ios::binary);
+    std::string zip_data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(zip_data.substr(0, 4), std::string("PK\x03\x04", 4));
+    EXPECT_NE(zip_data.find("xl/worksheets/sheet1.xml"), std::string::npos);
+    EXPECT_NE(zip_data.find("xl/worksheets/sheet2.xml"), std::string::npos);
+    EXPECT_NE(zip_data.find("xl/worksheets/sheet3.xml"), std::string::npos);
+    EXPECT_NE(zip_data.find("NAIC VM-20 Update"), std::string::npos);
 }
 
 } // namespace
-
-int main() {
-    test_normalize_url();
-    test_parse_search_results();
-    test_extract_document();
-    test_sentiment_analyzer();
-    test_ml_export();
-    test_metal_ml_similarity();
-    test_rich_html_and_patterns();
-    test_llm_response_parser();
-    test_markdown_ui_and_noise_stripping();
-    test_logical_pattern_extraction();
-
-    if (failures > 0) {
-        std::cerr << failures << " test assertion(s) failed.\n";
-        return 1;
-    }
-    std::cout << "All unit tests passed.\n";
-    return 0;
-}

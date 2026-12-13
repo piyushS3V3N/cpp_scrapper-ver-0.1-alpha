@@ -1,0 +1,4 @@
+EIOPA Solvency II Risk-Free Interest Rate Term Structure (2026)
+
+Effective 2026-01-01, EIOPA maintains the Ultimate Forward Rate (UFR) for EUR liabilities at 3.30%.
+Mass lapse shock calibration for retail savings and annuity policies remains 40% under standard formula.
