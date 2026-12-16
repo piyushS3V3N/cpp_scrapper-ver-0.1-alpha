@@ -1,18 +1,17 @@
+#include "app/cli_helpers.h"
+#include "common/ml_export.h"
+#include "html_parsing/html_parsing.h"
 #include "intel/intel_engine.h"
 #include "intel/pdf_parser.h"
 #include "intel/tabular_export.h"
-#include "html_parsing/html_parsing.h"
 #include "llm_backend/llm_backend.h"
-#include "ui/markdown_ui.h"
 #include "metal_ml/metal_ml.h"
-#include "common/ml_export.h"
 #include "pattern_analysis/pattern_analysis.h"
 #include "sentiment_analysis/sentiment_analysis.h"
+#include "ui/markdown_ui.h"
 #include "web_scraping/web_scraping.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,326 +28,6 @@
 
 namespace {
 
-struct CliOptions {
-    std::string query;
-    std::size_t limit = 10;
-    std::size_t concurrency = 6;
-    long timeout_sec = 15;
-    double dedup_threshold = 0.85;
-    bool rank_gpu = false;
-    bool gpu_info = false;
-    bool jsonl_stdout = false;
-    bool md_stdout = false;
-    bool show_all = false;
-    bool verbose = false;
-    bool no_color = false;
-    bool show_help = false;
-    bool extract_mode = false;
-    bool force_search = false;
-    std::size_t max_chunks = 24;
-    std::size_t chunk_chars = 1800;
-    std::filesystem::path output_file;
-    std::filesystem::path md_output_file;
-    std::filesystem::path csv_output_file;
-    std::filesystem::path xlsx_output_file;
-    std::filesystem::path baseline_snapshot;
-    std::filesystem::path save_snapshot;
-    std::filesystem::path lexicon_path;
-    std::vector<std::filesystem::path> filings;
-    std::vector<std::string> direct_urls;
-    std::vector<std::string> filters;
-    LlmConfig llm;
-};
-
-std::filesystem::path default_lexicon_cache_path() {
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg != '\0') {
-        return std::filesystem::path(xdg) / "cscrape" / "vader_lexicon.txt";
-    }
-    if (const char* home = std::getenv("HOME"); home && *home != '\0') {
-        return std::filesystem::path(home) / ".cache" / "cscrape" / "vader_lexicon.txt";
-    }
-    return std::filesystem::path(".cache") / "vader_lexicon.txt";
-}
-
-void print_usage(std::string_view prog_name) {
-    std::cerr << "Usage: " << prog_name << " [options] <query>\n\n"
-              << "Options:\n"
-              << "  -q, --query <text>          Search query (or pass as positional arg)\n"
-              << "  -n, --limit <count>         Max search results to fetch (default: 10)\n"
-              << "  -j, --concurrency <n>       Concurrent HTTP workers (default: 6)\n"
-              << "  -t, --timeout <sec>         Per-request timeout in seconds (default: 15)\n"
-              << "      --lexicon <path>        Path to VADER lexicon file/cache\n"
-              << "      --rank-gpu              Re-rank results by Metal GPU query relevance\n"
-              << "      --dedup-threshold <x>   Near-duplicate cosine threshold [0..1] (default: 0.85)\n"
-              << "      --gpu-info              Print Apple Metal / MLX GPU info and exit\n"
-              << "      --llm <model>           Synthesize insights via mlx-lm (e.g. mlx-community/Qwen2.5-3B-Instruct-4bit)\n"
-              << "      --llm-url <url>         LLM API URL (default: http://127.0.0.1:8080/v1/chat/completions)\n"
-              << "      --llm-provider <p>      Backend: auto, mlx-server, mlx-cli, ollama, openai (default: auto)\n"
-              << "      --llm-max-tokens <n>    Max tokens for LLM synthesis (default: 650)\n"
-              << "      --mlx-cli <bin>         Path to mlx_lm.generate binary (default: mlx_lm.generate)\n"
-              << "      --mlx-python <path>     Optional Python venv binary containing mlx_lm\n"
-              << "      --llm-api-key <key>     Optional bearer token for OpenAI-compatible servers\n"
-              << "      --md                    Emit raw Markdown report to stdout\n"
-              << "      --md-out <file.md>      Write raw Markdown report to file\n"
-              << "      --show-all              Include failed/403/empty sources in UI output\n"
-              << "  -v, --verbose               Show detailed table columns, entities, and raw metrics\n"
-              << "      --no-color              Disable ANSI color escapes in terminal UI\n"
-              << "      --jsonl                 Emit ML-ready JSONL records to stdout\n"
-              << "  -o, --out <file.jsonl>      Write ML-ready JSONL records + corpus summary to file\n\n"
-              << "Document Intelligence, Filing & Export Options:\n"
-              << "      --extract               Enable structured citation & change-tracking mode\n"
-              << "      --filing <path>         Ingest local PDF/HTML/TXT/MD filing or directory (repeatable)\n"
-              << "      --url <url>             Fetch direct document URL or PDF (repeatable)\n"
-              << "      --search                Also run web search when --filing or --url is provided\n"
-              << "      --filter <regex>        Pre-filter filing chunks by keyword/regex (repeatable)\n"
-              << "      --max-chunks <n>        Max pre-filtered chunks sent to LLM (default: 24)\n"
-              << "      --chunk-chars <n>       Target chunk size in chars (default: 1800)\n"
-              << "      --csv <file.csv>        Export structured findings table to CSV\n"
-              << "      --xlsx <file.xlsx>      Export multi-sheet Excel workbook (Findings/Alerts/Sources)\n"
-              << "      --baseline <file.json>  Compare against prior snapshot for change-detection alerts\n"
-              << "      --save-snapshot <file>  Save current snapshot JSON for future diffs\n"
-              << "  -h, --help                  Show this help message\n";
-}
-
-bool parse_size_arg(const char* value, std::size_t& out) {
-    if (!value || value[0] == '\0') return false;
-    for (const char* p = value; *p != '\0'; ++p) {
-        if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
-    }
-    try {
-        std::size_t idx = 0;
-        const unsigned long parsed = std::stoul(value, &idx);
-        if (value[idx] != '\0' || parsed == 0) return false;
-        out = static_cast<std::size_t>(parsed);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool parse_unit_double(const char* value, double& out) {
-    if (!value || value[0] == '\0') return false;
-    try {
-        std::size_t idx = 0;
-        const double parsed = std::stod(value, &idx);
-        if (value[idx] != '\0' || !std::isfinite(parsed) || parsed < 0.0 || parsed > 1.0) {
-            return false;
-        }
-        out = parsed;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-std::optional<CliOptions> parse_args(int argc, char* argv[]) {
-    CliOptions opts;
-    if (const char* env_url = std::getenv("CSCRAPE_LLM_URL"); env_url && *env_url != '\0') {
-        opts.llm.endpoint_url = env_url;
-    }
-    if (const char* env_cli = std::getenv("CSCRAPE_MLX_CLI"); env_cli && *env_cli != '\0') {
-        opts.llm.mlx_cli_bin = env_cli;
-    }
-    if (const char* env_py = std::getenv("CSCRAPE_MLX_PYTHON"); env_py && *env_py != '\0') {
-        opts.llm.mlx_python = env_py;
-    }
-    if (const char* env_key = std::getenv("CSCRAPE_LLM_API_KEY"); env_key && *env_key != '\0') {
-        opts.llm.api_key = env_key;
-    } else if (const char* openai_key = std::getenv("OPENAI_API_KEY"); openai_key && *openai_key != '\0') {
-        opts.llm.api_key = openai_key;
-    }
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        auto next_value = [&](const char* flag) -> const char* {
-            if (i + 1 >= argc) {
-                std::cerr << "Error: Missing value for " << flag << '\n';
-                return nullptr;
-            }
-            return argv[++i];
-        };
-
-        if (arg == "-h" || arg == "--help") {
-            opts.show_help = true;
-            return opts;
-        } else if (arg == "--gpu-info") {
-            opts.gpu_info = true;
-        } else if (arg == "--rank-gpu") {
-            opts.rank_gpu = true;
-        } else if (arg == "--jsonl") {
-            opts.jsonl_stdout = true;
-        } else if (arg == "--md") {
-            opts.md_stdout = true;
-        } else if (arg == "--show-all") {
-            opts.show_all = true;
-        } else if (arg == "-v" || arg == "--verbose") {
-            opts.verbose = true;
-        } else if (arg == "--no-color") {
-            opts.no_color = true;
-        } else if (arg == "--extract") {
-            opts.extract_mode = true;
-        } else if (arg == "--search") {
-            opts.force_search = true;
-        } else if (arg == "--filing") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.filings.emplace_back(val);
-            opts.extract_mode = true;
-        } else if (arg == "--url") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.direct_urls.emplace_back(val);
-        } else if (arg == "--filter") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.filters.emplace_back(val);
-            opts.extract_mode = true;
-        } else if (arg == "--max-chunks") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_size_arg(val, opts.max_chunks)) {
-                std::cerr << "Error: Invalid positive integer for --max-chunks\n";
-                return std::nullopt;
-            }
-            opts.extract_mode = true;
-        } else if (arg == "--chunk-chars") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_size_arg(val, opts.chunk_chars)) {
-                std::cerr << "Error: Invalid positive integer for --chunk-chars\n";
-                return std::nullopt;
-            }
-            opts.extract_mode = true;
-        } else if (arg == "--csv") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.csv_output_file = val;
-            opts.extract_mode = true;
-        } else if (arg == "--xlsx") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.xlsx_output_file = val;
-            opts.extract_mode = true;
-        } else if (arg == "--baseline") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.baseline_snapshot = val;
-            opts.extract_mode = true;
-        } else if (arg == "--save-snapshot") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.save_snapshot = val;
-            opts.extract_mode = true;
-        } else if (arg == "-q" || arg == "--query") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.query = val;
-        } else if (arg == "-n" || arg == "--limit") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_size_arg(val, opts.limit)) {
-                std::cerr << "Error: Invalid positive integer for --limit\n";
-                return std::nullopt;
-            }
-        } else if (arg == "-j" || arg == "--concurrency") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_size_arg(val, opts.concurrency)) {
-                std::cerr << "Error: Invalid positive integer for --concurrency\n";
-                return std::nullopt;
-            }
-        } else if (arg == "-t" || arg == "--timeout") {
-            const char* val = next_value(argv[i]);
-            std::size_t tmp = 0;
-            if (!val || !parse_size_arg(val, tmp)) {
-                std::cerr << "Error: Invalid positive integer for --timeout\n";
-                return std::nullopt;
-            }
-            opts.timeout_sec = static_cast<long>(tmp);
-        } else if (arg == "--dedup-threshold") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_unit_double(val, opts.dedup_threshold)) {
-                std::cerr << "Error: --dedup-threshold must be in [0.0, 1.0]\n";
-                return std::nullopt;
-            }
-        } else if (arg == "--lexicon") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.lexicon_path = val;
-        } else if (arg == "--llm") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.llm.model = val;
-        } else if (arg == "--llm-url") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.llm.endpoint_url = val;
-        } else if (arg == "--llm-provider") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            const std::string_view p = val;
-            if (p == "auto") opts.llm.provider = LlmProvider::Auto;
-            else if (p == "mlx-server") opts.llm.provider = LlmProvider::MlxLmServer;
-            else if (p == "mlx-cli") opts.llm.provider = LlmProvider::MlxLmCli;
-            else if (p == "ollama") opts.llm.provider = LlmProvider::Ollama;
-            else if (p == "openai") opts.llm.provider = LlmProvider::OpenAI;
-            else {
-                std::cerr << "Error: --llm-provider must be auto, mlx-server, mlx-cli, ollama, or openai\n";
-                return std::nullopt;
-            }
-        } else if (arg == "--llm-max-tokens") {
-            const char* val = next_value(argv[i]);
-            if (!val || !parse_size_arg(val, opts.llm.max_tokens)) {
-                std::cerr << "Error: Invalid positive integer for --llm-max-tokens\n";
-                return std::nullopt;
-            }
-        } else if (arg == "--mlx-cli") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.llm.mlx_cli_bin = val;
-        } else if (arg == "--mlx-python") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.llm.mlx_python = val;
-        } else if (arg == "--llm-api-key") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.llm.api_key = val;
-        } else if (arg == "--md-out") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.md_output_file = val;
-        } else if (arg == "-o" || arg == "--out") {
-            const char* val = next_value(argv[i]);
-            if (!val) return std::nullopt;
-            opts.output_file = val;
-        } else if (!arg.empty() && arg.front() == '-') {
-            std::cerr << "Error: Unknown option '" << arg << "'\n";
-            return std::nullopt;
-        } else {
-            if (!opts.query.empty()) opts.query.push_back(' ');
-            opts.query.append(arg);
-        }
-    }
-
-    if (opts.query.empty() && !opts.gpu_info) {
-        if (!opts.filings.empty() || !opts.direct_urls.empty()) {
-            opts.query = "document intelligence extraction";
-        } else {
-            std::cerr << "Error: Search query (or --filing / --url) is required.\n";
-            return std::nullopt;
-        }
-    }
-    return opts;
-}
-
-bool has_ci_suffix(std::string_view hay, std::string_view suffix) {
-    const std::string_view path_part = hay.substr(0, hay.find_first_of("?#"));
-    return path_part.size() >= suffix.size() &&
-           std::equal(suffix.begin(), suffix.end(),
-                      path_part.end() - static_cast<std::ptrdiff_t>(suffix.size()),
-                      [](char a, char b) {
-                          return std::tolower(static_cast<unsigned char>(a)) ==
-                                 std::tolower(static_cast<unsigned char>(b));
-                      });
-}
-
 bool is_pdf_response(std::string_view content_type, std::string_view url, std::string_view body) {
     auto lower_contains = [](std::string_view hay, std::string_view needle) {
         if (hay.size() < needle.size()) return false;
@@ -359,7 +38,7 @@ bool is_pdf_response(std::string_view content_type, std::string_view url, std::s
                            }) != hay.end();
     };
     return lower_contains(content_type, "application/pdf") ||
-           has_ci_suffix(url, ".pdf") ||
+           cli::has_ci_suffix(url, ".pdf") ||
            intel::looks_like_pdf(body);
 }
 
@@ -392,46 +71,8 @@ bool is_parseable_text_response(std::string_view content_type, std::string_view 
         ".webp", ".svg", ".mp3", ".mp4", ".exe", ".dmg"
     };
     return std::none_of(std::begin(kBinaryExts), std::end(kBinaryExts), [&](const char* ext) {
-        return has_ci_suffix(url, ext);
+        return cli::has_ci_suffix(url, ext);
     });
-}
-
-std::vector<std::filesystem::path> collect_filing_paths(const std::vector<std::filesystem::path>& inputs) {
-    std::vector<std::filesystem::path> out;
-    auto is_supported = [&](const std::filesystem::path& p) {
-        const std::string ext = p.extension().string();
-        return has_ci_suffix(ext, ".pdf") || has_ci_suffix(ext, ".html") ||
-               has_ci_suffix(ext, ".htm") || has_ci_suffix(ext, ".txt") ||
-               has_ci_suffix(ext, ".md");
-    };
-
-    std::error_code ec;
-    for (const auto& inp : inputs) {
-        if (std::filesystem::is_directory(inp, ec)) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(inp, ec)) {
-                if (entry.is_regular_file(ec) && is_supported(entry.path())) {
-                    out.push_back(entry.path());
-                }
-            }
-        } else if (std::filesystem::is_regular_file(inp, ec)) {
-            out.push_back(inp);
-        } else {
-            std::cerr << "Warning: Filing path not found: " << inp.string() << '\n';
-        }
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-std::string read_file_bytes(const std::filesystem::path& path) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) return {};
-    const auto sz = ifs.tellg();
-    if (sz <= 0) return {};
-    std::string data(static_cast<std::size_t>(sz), '\0');
-    ifs.seekg(0);
-    if (!ifs.read(data.data(), sz)) return {};
-    return data;
 }
 
 void print_gpu_info() {
@@ -444,7 +85,7 @@ void print_gpu_info() {
               << "Architecture:    " << (info.architecture.empty() ? "n/a" : info.architecture) << '\n';
 }
 
-bool stdout_supports_color(const CliOptions& opts) {
+bool stdout_supports_color(const cli::CliOptions& opts) {
     if (opts.no_color || std::getenv("NO_COLOR") != nullptr) {
         return false;
     }
@@ -455,19 +96,131 @@ bool stdout_supports_color(const CliOptions& opts) {
 #endif
 }
 
+CorpusDocumentInput record_to_corpus_input(const ScrapedRecord& rec) {
+    CorpusDocumentInput ci;
+    ci.url = rec.search_result.url;
+    ci.document = rec.document;
+    ci.patterns = rec.patterns;
+    if (rec.sentiment.has_value()) {
+        ci.sentiment_compound = rec.sentiment->compound;
+    }
+    ci.is_near_duplicate = rec.semantic.is_near_duplicate;
+    ci.fetch_ok = rec.fetch_result.ok();
+    if (!rec.fetch_result.ok()) {
+        ci.status_note = "HTTP " + std::to_string(rec.fetch_result.http_status);
+        if (!rec.fetch_result.error.empty()) {
+            ci.status_note += " (" + rec.fetch_result.error + ")";
+        }
+    } else if (!is_parseable_text_response(rec.fetch_result.content_type, rec.search_result.url)) {
+        ci.status_note = "skipped non-HTML (" +
+                         (rec.fetch_result.content_type.empty()
+                              ? std::string("binary")
+                              : rec.fetch_result.content_type) +
+                         ")";
+    } else if (rec.document.word_count == 0) {
+        ci.status_note = "0 words extracted (dynamic JS or empty page)";
+    }
+    return ci;
+}
+
+std::optional<intel::CorpusSnapshot> load_or_build_baseline(
+    const cli::CliOptions& opts,
+    std::string_view timestamp,
+    const SentimentAnalyzer* analyzer) {
+    std::optional<intel::CorpusSnapshot> baseline;
+    auto merge_snap = [&](intel::CorpusSnapshot next) {
+        if (!baseline.has_value()) {
+            baseline = std::move(next);
+            return;
+        }
+        baseline->entries.insert(
+            baseline->entries.end(),
+            std::make_move_iterator(next.entries.begin()),
+            std::make_move_iterator(next.entries.end()));
+    };
+
+    if (!opts.baseline_snapshot.empty()) {
+        auto snap = intel::load_snapshot_json(opts.baseline_snapshot);
+        if (snap.has_value()) {
+            merge_snap(std::move(*snap));
+        } else {
+            std::cerr << "Warning: Could not load baseline snapshot '"
+                      << opts.baseline_snapshot.string() << "'; skipping.\n";
+        }
+    }
+
+    std::vector<std::filesystem::path> vs_filing_inputs;
+    for (const auto& vp : opts.vs_paths) {
+        std::error_code ec;
+        if (cli::has_ci_suffix(vp.string(), ".json") && std::filesystem::is_regular_file(vp, ec)) {
+            auto snap = intel::load_snapshot_json(vp);
+            if (snap.has_value()) {
+                merge_snap(std::move(*snap));
+            } else {
+                std::cerr << "Warning: Could not load baseline snapshot '" << vp.string() << "'.\n";
+            }
+        } else {
+            vs_filing_inputs.push_back(vp);
+        }
+    }
+
+    if (!vs_filing_inputs.empty()) {
+        const auto vs_files = cli::collect_filing_paths(vs_filing_inputs);
+        if (vs_files.empty()) {
+            std::cerr << "Warning: No readable filings found under --vs baseline path(s).\n";
+        } else {
+            std::vector<ScrapedRecord> vs_records;
+            std::vector<std::string> vs_texts;
+            cli::ingest_local_filings(
+                vs_files, opts.query, timestamp, 0, analyzer, vs_records, vs_texts);
+            std::vector<CorpusDocumentInput> vs_inputs;
+            vs_inputs.reserve(vs_records.size());
+            std::transform(vs_records.begin(), vs_records.end(),
+                           std::back_inserter(vs_inputs), record_to_corpus_input);
+            merge_snap(intel::build_corpus_snapshot(opts.query, timestamp, vs_inputs));
+        }
+    }
+
+    return baseline;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
-    const auto parsed = parse_args(argc, argv);
+    auto parsed = cli::parse_args(argc, argv);
     if (!parsed.has_value()) {
-        print_usage(argc > 0 ? argv[0] : "cscrape");
+        cli::print_usage(argc > 0 ? argv[0] : "cscrape");
         return 1;
     }
 
-    const CliOptions& opts = *parsed;
+    cli::CliOptions opts = std::move(*parsed);
     if (opts.show_help) {
-        print_usage(argc > 0 ? argv[0] : "cscrape");
+        cli::print_usage(argc > 0 ? argv[0] : "cscrape");
         return 0;
+    }
+
+    if (opts.init_config) {
+        const auto cfg_path = cli::default_user_config_path();
+        if (!cli::write_starter_config(cfg_path)) {
+            std::cerr << "Error: Could not write starter config to '" << cfg_path.string() << "'.\n";
+            return 1;
+        }
+        std::cout << "Created starter config at: " << cfg_path.string() << '\n';
+        if (opts.query.empty() && !opts.doctor && !opts.gpu_info && !opts.interactive) {
+            return 0;
+        }
+    }
+
+    if (opts.interactive) {
+        auto wiz = cli::run_interactive_wizard(std::move(opts));
+        if (!wiz.has_value()) {
+            return 1;
+        }
+        opts = std::move(*wiz);
+    }
+
+    if (opts.doctor) {
+        return cli::run_doctor_check(opts);
     }
 
     if (opts.gpu_info) {
@@ -478,7 +231,7 @@ int main(int argc, char* argv[]) {
     }
 
     const std::filesystem::path lexicon_cache =
-        opts.lexicon_path.empty() ? default_lexicon_cache_path() : opts.lexicon_path;
+        opts.lexicon_path.empty() ? cli::default_lexicon_cache_path() : opts.lexicon_path;
 
     const auto analyzer = SentimentAnalyzer::load_or_fetch(lexicon_cache);
     if (!analyzer.has_value()) {
@@ -508,7 +261,7 @@ int main(int argc, char* argv[]) {
         search_resp.results.push_back(std::move(sr));
     }
 
-    const auto local_filings = collect_filing_paths(opts.filings);
+    const auto local_filings = cli::collect_filing_paths(opts.filings);
     if (search_resp.results.empty() && local_filings.empty()) {
         std::cerr << "No search results or local filings found for \"" << opts.query << "\".\n";
         for (const auto& diag : search_resp.diagnostics) {
@@ -527,11 +280,11 @@ int main(int argc, char* argv[]) {
     const auto fetched_pages = fetch_urls_concurrent(urls, opts.concurrency, fetch_opts);
     const std::string timestamp = current_iso8601_utc();
 
-    const std::size_t total_sources = search_resp.results.size() + local_filings.size();
-    std::vector<ScrapedRecord> records(total_sources);
-    std::vector<std::string> doc_texts(total_sources);
+    const std::size_t web_count = search_resp.results.size();
+    std::vector<ScrapedRecord> records(web_count);
+    std::vector<std::string> doc_texts(web_count);
 
-    for (std::size_t idx = 0; idx < search_resp.results.size(); ++idx) {
+    for (std::size_t idx = 0; idx < web_count; ++idx) {
         ScrapedRecord& record = records[idx];
         record.query = opts.query;
         record.rank = idx + 1;
@@ -569,54 +322,23 @@ int main(int argc, char* argv[]) {
             record.search_result.url, opts.query, pattern_doc);
     }
 
-    for (std::size_t f_idx = 0; f_idx < local_filings.size(); ++f_idx) {
-        const std::size_t idx = search_resp.results.size() + f_idx;
-        const std::filesystem::path& fpath = local_filings[f_idx];
-        std::error_code ec;
-        const std::string canonical_path = std::filesystem::weakly_canonical(fpath, ec).string();
-        const std::string display_path = canonical_path.empty() ? fpath.string() : canonical_path;
-
-        ScrapedRecord& record = records[idx];
-        record.query = opts.query;
-        record.rank = idx + 1;
-        record.search_result.title = fpath.filename().string();
-        record.search_result.url = display_path;
-        record.fetched_at_iso8601 = timestamp;
-
-        const std::string bytes = read_file_bytes(fpath);
-        if (!bytes.empty()) {
-            record.fetch_result.url = display_path;
-            record.fetch_result.final_url = display_path;
-            record.fetch_result.http_status = 200;
-            record.fetch_result.body = "local-filing";
-            if (has_ci_suffix(fpath.string(), ".pdf") || intel::looks_like_pdf(bytes)) {
-                record.fetch_result.content_type = "application/pdf";
-                record.document = intel::extract_document_from_pdf(bytes);
-            } else if (has_ci_suffix(fpath.string(), ".html") || has_ci_suffix(fpath.string(), ".htm")) {
-                record.fetch_result.content_type = "text/html";
-                record.document = extract_document_from_html(bytes);
-            } else {
-                record.fetch_result.content_type = "text/plain";
-                record.document.text = bytes;
-                std::size_t wc = 0;
-                bool in_w = false;
-                for (const char ch : bytes) {
-                    if (std::isspace(static_cast<unsigned char>(ch))) in_w = false;
-                    else if (!in_w) { in_w = true; ++wc; }
-                }
-                record.document.word_count = wc;
-            }
-            if (record.document.title.empty()) {
-                record.document.title = fpath.filename().string();
-            }
-            doc_texts[idx] = record.document.text;
-            if (analyzer.has_value() && !record.document.text.empty()) {
-                record.sentiment = analyzer->analyze(record.document.text);
-            }
-        } else {
-            record.fetch_result.error = "Unable to read local filing";
-        }
-        record.patterns = extract_document_patterns(display_path, opts.query, record.document);
+    if (!local_filings.empty()) {
+        std::vector<ScrapedRecord> local_records;
+        std::vector<std::string> local_texts;
+        cli::ingest_local_filings(
+            local_filings,
+            opts.query,
+            timestamp,
+            web_count,
+            analyzer.has_value() ? &(*analyzer) : nullptr,
+            local_records,
+            local_texts);
+        records.insert(records.end(),
+                       std::make_move_iterator(local_records.begin()),
+                       std::make_move_iterator(local_records.end()));
+        doc_texts.insert(doc_texts.end(),
+                         std::make_move_iterator(local_texts.begin()),
+                         std::make_move_iterator(local_texts.end()));
     }
 
     const auto batch_ml = metal_ml::analyze_relevance_and_duplicates(
@@ -629,33 +351,7 @@ int main(int argc, char* argv[]) {
         if (idx < batch_ml.metrics.size()) {
             records[idx].semantic = batch_ml.metrics[idx];
         }
-
-        CorpusDocumentInput ci;
-        ci.url = records[idx].search_result.url;
-        ci.document = records[idx].document;
-        ci.patterns = records[idx].patterns;
-        if (records[idx].sentiment.has_value()) {
-            ci.sentiment_compound = records[idx].sentiment->compound;
-        }
-        ci.is_near_duplicate = records[idx].semantic.is_near_duplicate;
-        ci.fetch_ok = records[idx].fetch_result.ok();
-        if (!records[idx].fetch_result.ok()) {
-            ci.status_note = "HTTP " + std::to_string(records[idx].fetch_result.http_status);
-            if (!records[idx].fetch_result.error.empty()) {
-                ci.status_note += " (" + records[idx].fetch_result.error + ")";
-            }
-        } else if (!is_parseable_text_response(
-                       records[idx].fetch_result.content_type,
-                       records[idx].search_result.url)) {
-            ci.status_note = "skipped non-HTML (" +
-                             (records[idx].fetch_result.content_type.empty()
-                                  ? std::string("binary")
-                                  : records[idx].fetch_result.content_type) +
-                             ")";
-        } else if (records[idx].document.word_count == 0) {
-            ci.status_note = "0 words extracted (dynamic JS or empty page)";
-        }
-        corpus_inputs.push_back(std::move(ci));
+        corpus_inputs.push_back(record_to_corpus_input(records[idx]));
     }
 
     const CorpusPatterns corpus = synthesize_corpus_patterns(corpus_inputs);
@@ -664,14 +360,8 @@ int main(int argc, char* argv[]) {
     std::optional<intel::IntelReport> intel_report;
 
     if (opts.extract_mode) {
-        std::optional<intel::CorpusSnapshot> baseline_snap;
-        if (!opts.baseline_snapshot.empty()) {
-            baseline_snap = intel::load_snapshot_json(opts.baseline_snapshot);
-            if (!baseline_snap.has_value()) {
-                std::cerr << "Warning: Could not load baseline snapshot '"
-                          << opts.baseline_snapshot.string() << "'; skipping diff baseline.\n";
-            }
-        }
+        const auto baseline_snap = load_or_build_baseline(
+            opts, timestamp, analyzer.has_value() ? &(*analyzer) : nullptr);
 
         if (!opts.llm.model.empty() && !opts.jsonl_stdout && !opts.md_stdout) {
             std::cerr << "[Extracting structured findings via " << opts.llm.model << "...]\n";
@@ -697,6 +387,15 @@ int main(int argc, char* argv[]) {
         if (!opts.csv_output_file.empty()) {
             if (!intel::write_findings_csv_file(intel_report->findings, opts.csv_output_file)) {
                 std::cerr << "Error: Could not write CSV '" << opts.csv_output_file.string() << "'.\n";
+                return 1;
+            }
+        }
+
+        if (!opts.alerts_csv_output_file.empty()) {
+            if (!intel::write_change_alerts_csv_file(
+                    intel_report->change_alerts, opts.alerts_csv_output_file)) {
+                std::cerr << "Error: Could not write alerts CSV '"
+                          << opts.alerts_csv_output_file.string() << "'.\n";
                 return 1;
             }
         }
@@ -799,21 +498,26 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (file_out.is_open() && !opts.jsonl_stdout) {
-        std::cerr << "Saved " << records.size() << " JSONL records + corpus summary to "
-                  << opts.output_file.string() << '\n';
-    }
-    if (!opts.md_output_file.empty() && !opts.jsonl_stdout) {
-        std::cerr << "Saved Markdown report to " << opts.md_output_file.string() << '\n';
-    }
-    if (!opts.csv_output_file.empty() && !opts.jsonl_stdout) {
-        std::cerr << "Saved CSV findings table to " << opts.csv_output_file.string() << '\n';
-    }
-    if (!opts.xlsx_output_file.empty() && !opts.jsonl_stdout) {
-        std::cerr << "Saved Excel workbook to " << opts.xlsx_output_file.string() << '\n';
-    }
-    if (!opts.save_snapshot.empty() && !opts.jsonl_stdout) {
-        std::cerr << "Saved corpus snapshot to " << opts.save_snapshot.string() << '\n';
+    if (!opts.jsonl_stdout) {
+        if (file_out.is_open()) {
+            std::cerr << "Saved " << records.size() << " JSONL records + summary to "
+                      << opts.output_file.string() << '\n';
+        }
+        if (!opts.md_output_file.empty()) {
+            std::cerr << "Saved Markdown report to " << opts.md_output_file.string() << '\n';
+        }
+        if (!opts.csv_output_file.empty()) {
+            std::cerr << "Saved CSV findings table to " << opts.csv_output_file.string() << '\n';
+        }
+        if (!opts.alerts_csv_output_file.empty()) {
+            std::cerr << "Saved Change Alerts CSV to " << opts.alerts_csv_output_file.string() << '\n';
+        }
+        if (!opts.xlsx_output_file.empty()) {
+            std::cerr << "Saved Excel workbook to " << opts.xlsx_output_file.string() << '\n';
+        }
+        if (!opts.save_snapshot.empty()) {
+            std::cerr << "Saved corpus snapshot to " << opts.save_snapshot.string() << '\n';
+        }
     }
 
     return 0;

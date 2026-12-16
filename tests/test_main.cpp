@@ -1,3 +1,4 @@
+#include "app/cli_helpers.h"
 #include "intel/intel_engine.h"
 #include "intel/pdf_parser.h"
 #include "intel/tabular_export.h"
@@ -919,6 +920,125 @@ TEST(TabularExportTest, WritesValidCsvAndMultiSheetXlsxWorkbook) {
     EXPECT_NE(zip_data.find("xl/worksheets/sheet2.xml"), std::string::npos);
     EXPECT_NE(zip_data.find("xl/worksheets/sheet3.xml"), std::string::npos);
     EXPECT_NE(zip_data.find("NAIC VM-20 Update"), std::string::npos);
+
+    const std::filesystem::path alerts_csv_path =
+        std::filesystem::temp_directory_path() / "cscrape_gtest_alerts.csv";
+    TempFileGuard alerts_guard(alerts_csv_path);
+    ASSERT_TRUE(intel::write_change_alerts_csv_file(report.change_alerts, alerts_csv_path));
+    std::ifstream aifs(alerts_csv_path);
+    std::string acontent((std::istreambuf_iterator<char>(aifs)), std::istreambuf_iterator<char>());
+    EXPECT_NE(acontent.find("Mortality Table"), std::string::npos);
+}
+
+TEST(HtmlParsingTest, ExtractsMetadataFromPlainTextAndMarkdown) {
+    const std::string md =
+        "# EIOPA Risk-Free Rate Update\n\n"
+        "Effective 2026-01-01, UFR remains 3.30%.\n"
+        "## Solvency Impact\n"
+        "Mass lapse calibration remains 40%.\n";
+    const ExtractedDocument doc = extract_document_from_text(md, "fallback.txt");
+    EXPECT_EQ(doc.title, "EIOPA Risk-Free Rate Update");
+    EXPECT_EQ(doc.published_at, "2026-01-01");
+    ASSERT_GE(doc.headings.size(), 2u);
+    EXPECT_EQ(doc.headings[1], "Solvency Impact");
+    EXPECT_GT(doc.word_count, 10u);
+
+    const std::string plain =
+        "EIOPA Solvency II Curve\n\n"
+        "Effective 2026-03-31, capital ratio stands at 212%.\n";
+    const ExtractedDocument plain_doc = extract_document_from_text(plain);
+    EXPECT_EQ(plain_doc.title, "EIOPA Solvency II Curve");
+    EXPECT_EQ(plain_doc.published_at, "2026-03-31");
+}
+
+TEST(CliHelpersTest, SmartPositionalArgsExportBundlesPresetsAndConfig) {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "cscrape_cli_test_dir";
+    std::filesystem::create_directories(tmp_dir);
+    const std::filesystem::path sample_txt = tmp_dir / "note.txt";
+    {
+        std::ofstream ofs(sample_txt);
+        ofs << "# Sample Filing Note\nDate: 2026-05-01\nCapital buffer threshold raised to 12.5%.\n";
+    }
+    const std::filesystem::path cfg_path = tmp_dir / "test.config";
+    {
+        std::ofstream ofs(cfg_path);
+        ofs << "llm_model = qwen-test\n"
+            << "llm_provider = mlx-cli\n"
+            << "limit = 7\n"
+            << "rank_gpu = true\n";
+    }
+    TempFileGuard dir_guard(tmp_dir);
+    TempFileGuard note_guard(sample_txt);
+    TempFileGuard cfg_guard(cfg_path);
+
+    // Smart positional file + URL + --preset + --vs + --export
+    std::string a0 = "cscrape";
+    std::string a1 = "--no-config";
+    std::string a2 = sample_txt.string();
+    std::string a3 = "https://example.com/filing.pdf";
+    std::string a4 = "--preset";
+    std::string a5 = "regulatory";
+    std::string a6 = "--vs";
+    std::string a7 = sample_txt.string();
+    std::string a8 = "--export";
+    std::string a9 = (tmp_dir / "out_bundle").string();
+    std::string a10 = "--csv";
+    std::string a11 = (tmp_dir / "custom.csv").string();
+    char* argv[] = {
+        a0.data(), a1.data(), a2.data(), a3.data(), a4.data(), a5.data(),
+        a6.data(), a7.data(), a8.data(), a9.data(), a10.data(), a11.data()
+    };
+
+    const auto opts = cli::parse_args(12, argv);
+    ASSERT_TRUE(opts.has_value());
+    EXPECT_TRUE(opts->extract_mode);
+    ASSERT_EQ(opts->filings.size(), 1u);
+    EXPECT_EQ(opts->filings[0], sample_txt);
+    ASSERT_EQ(opts->direct_urls.size(), 1u);
+    EXPECT_EQ(opts->direct_urls[0], "https://example.com/filing.pdf");
+    ASSERT_EQ(opts->vs_paths.size(), 1u);
+    EXPECT_FALSE(opts->filters.empty());
+    EXPECT_EQ(opts->csv_output_file, tmp_dir / "custom.csv");
+    EXPECT_EQ(opts->alerts_csv_output_file, tmp_dir / "out_bundle_alerts.csv");
+    EXPECT_EQ(opts->xlsx_output_file, tmp_dir / "out_bundle.xlsx");
+    EXPECT_EQ(opts->md_output_file, tmp_dir / "out_bundle.md");
+    EXPECT_EQ(opts->output_file, tmp_dir / "out_bundle.jsonl");
+    EXPECT_EQ(opts->save_snapshot, tmp_dir / "out_bundle.snapshot.json");
+
+    // Config file application + directory export slug
+    cli::CliOptions cfg_opts;
+    ASSERT_TRUE(cli::apply_config_file(cfg_path, cfg_opts));
+    EXPECT_EQ(cfg_opts.llm.model, "qwen-test");
+    EXPECT_EQ(cfg_opts.llm.provider, LlmProvider::MlxLmCli);
+    EXPECT_EQ(cfg_opts.limit, 7u);
+    EXPECT_TRUE(cfg_opts.rank_gpu);
+
+    // Local filing ingestion populates title and publication date
+    std::vector<ScrapedRecord> ingested;
+    std::vector<std::string> texts;
+    cli::ingest_local_filings({sample_txt}, "capital threshold", "2026-05-02T00:00:00Z",
+                              0, nullptr, ingested, texts);
+    ASSERT_EQ(ingested.size(), 1u);
+    EXPECT_EQ(ingested[0].document.title, "Sample Filing Note");
+    EXPECT_EQ(ingested[0].document.published_at, "2026-05-01");
+
+    // Interactive wizard flow (mode 3 compare)
+    std::istringstream wiz_in("3\n" + sample_txt.string() + "\n" + sample_txt.string() +
+                              "\ncapital review\nfinancial\n" + (tmp_dir / "").string() + "\n\n");
+    std::ostringstream wiz_out;
+    const auto wiz_opts = cli::run_interactive_wizard(cli::CliOptions{}, wiz_in, wiz_out);
+    ASSERT_TRUE(wiz_opts.has_value());
+    EXPECT_TRUE(wiz_opts->extract_mode);
+    EXPECT_EQ(wiz_opts->query, "capital review");
+    EXPECT_EQ(wiz_opts->xlsx_output_file, tmp_dir / "capital-review.xlsx");
+    EXPECT_NE(wiz_out.str().find("Equivalent CLI command:"), std::string::npos);
+
+    // Invalid preset fails cleanly
+    std::string b1 = "--preset";
+    std::string b2 = "nonexistent_preset";
+    char* bad_argv[] = {a0.data(), a1.data(), b1.data(), b2.data()};
+    EXPECT_FALSE(cli::parse_args(4, bad_argv).has_value());
 }
 
 } // namespace

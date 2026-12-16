@@ -1,27 +1,47 @@
 # `cscrape` — High-Throughput C++20 Web & Document Intelligence Engine
 [![CMake](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml/badge.svg)](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml)
 
-A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated deduplication, and structured document intelligence pipeline. It fetches web pages concurrently with `libcurl`, parses HTML and compressed PDFs (`FlateDecode` via `zlib`) into semantic chunks, pre-filters chunks in C++ before LLM inference, enforces verbatim source citations, detects quarter-over-quarter changes against JSON baselines, and exports CSV, native multi-sheet `.xlsx` workbooks, JSONL, and ANSI Markdown reports.
+A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated deduplication, and structured document intelligence pipeline. It fetches web pages concurrently with `libcurl`, parses HTML, plain text/Markdown, and compressed PDFs (`FlateDecode` via `zlib`) into semantic chunks, pre-filters chunks in C++ before LLM inference, enforces verbatim source citations, detects quarter-over-quarter changes directly across folders or JSON snapshots, and exports CSV, native multi-sheet `.xlsx` workbooks, JSONL, and ANSI Markdown reports.
+
+## Quick Start (Zero-Ceremony CLI)
+
+```bash
+# Guided interactive mode (prompts for search, local analysis, or A-vs-B comparison)
+./build/cscrape
+
+# Check Metal GPU, zlib PDF support, VADER cache & LLM endpoints
+./build/cscrape --doctor
+
+# Smart positional args: files/folders and URLs are auto-detected (no --filing/--url needed)
+./build/cscrape data/sample/q2_2026
+./build/cscrape https://example.com/filing.pdf --export /tmp/filing_out
+
+# One-command period comparison & full export bundle (.csv, _alerts.csv, .xlsx, .md, .jsonl, .snapshot.json)
+./build/cscrape data/sample/q2_2026 --vs data/sample/q1_2026 --preset regulatory --export /tmp/q2_report
+
+# Save preferred LLM / filter defaults once (~/.config/cscrape/config)
+./build/cscrape --init-config
+```
 
 ## Features
 
-- **Concurrent Web & Direct Document Fetching**: Bounded worker pool over RAII-managed `libcurl` handles (`--url` for direct HTML/PDF links, plus multi-engine web search across DuckDuckGo HTML/Lite and Bing RSS).
-- **Local Filing & Compressed PDF Ingestion (`--filing`)**: Recursively ingests local `.pdf`, `.html`, `.txt`, and `.md` documents, decoding uncompressed and `FlateDecode` PDF text streams directly in C++ without external Python PDF dependencies.
-- **C++ Regex/Keyword Chunk Pre-Filtering (`--filter`, `--max-chunks`)**: Chunks large filings (~1,800 chars with heading context), deduplicates overlapping passages, and filters by user or domain keywords before invoking any LLM—reducing prompt tokens and avoiding context-window overflows.
-- **Verbatim Citation & Verifier Gate (`--extract`)**: Prompts LLMs (`mlx-lm`, `ollama`, or OpenAI-compatible servers) to return strict JSON findings anchored by exact verbatim quotes, document titles, dates, and URLs/paths, then validates and recovers quotes directly against the ingested source chunks.
-- **Temporal Change-Detection Alerts (`--baseline`, `--save-snapshot`)**: Computes structural snapshots and detects added, removed, or modified regulatory thresholds, tables, and rules across periods.
-- **Multi-Format Export (`--csv`, `--xlsx`, `--jsonl`, `--md`)**: Outputs RFC-4180 CSV, native 3-sheet OpenXML `.xlsx` workbooks (`Findings`, `Alerts`, `Sources`), ML-ready JSONL, and terminal/raw Markdown tables.
-- **Apple Silicon Metal GPU (`mlx`) & VADER Sentiment**: Uses `libmlx` on Apple Silicon for L2-normalized embedding similarity and near-duplicate suppression, plus cached VADER sentiment scoring (`vader_lexicon.txt`).
+- **Smart Positional Auto-Detection & Guided Mode (`-i` / `--interactive`)**: Pass local files, directories, `https://...` URLs, or search terms directly without verbose flags; or launch `./build/cscrape` in a terminal for a guided setup wizard that prints the reusable CLI equivalent.
+- **One-Command Corpus Comparison (`--vs <path>`)**: Compare current documents directly against a prior directory, file, or saved `.json` snapshot without a manual two-step snapshot workflow.
+- **One-Shot Multi-Format Export (`--export <prefix|dir>`)**: Writes `.csv` findings, `_alerts.csv` change alerts, native 3-sheet OpenXML `.xlsx` (`Findings`, `Change Alerts`, `Sources & Stats`), `.md`, `.jsonl`, and `.snapshot.json` in a single flag (individual flags always override).
+- **Domain Filter Presets (`--preset`)**: Built-in C++ pre-filter patterns (`regulatory`, `financial`, `risk`, `tech`) alongside custom `--filter` regexes to cut LLM prompt tokens and isolate high-signal clauses before inference.
+- **Persistent Config & Environment Readiness (`--doctor`, `--init-config`)**: Load defaults automatically from `~/.config/cscrape/config` and `./.cscraperc` (disable with `--no-config`), and verify GPU, `zlib` PDF decompression, VADER lexicon cache, and LLM endpoints in one check.
+- **Concurrent Web & Compressed PDF Ingestion**: Bounded worker pool over RAII `libcurl` handles, `libxml2` DOM/table cleanup, plain-text/Markdown title & date extraction, and in-process `FlateDecode` PDF text extraction.
+- **Verbatim Citation Verifier Gate & Apple Silicon Metal GPU (`mlx`)**: Validates every LLM-extracted `verbatim_quote` against ingested source text in C++, computes GPU L2-normalized similarity/dedup on Apple Silicon (`libmlx`), and scores VADER sentiment locally.
 
 ## Repository Layout
 
 ```text
 ├── CMakeLists.txt
 ├── src/
-│   ├── app/main.cpp                  # CLI entry point & pipeline orchestration
+│   ├── app/                          # CLI entry point, config loader, presets, wizard & --doctor
 │   ├── common/                       # Minimal JSON parser & JSONL exporter
 │   ├── ui/                           # ANSI & raw Markdown terminal renderer
-│   ├── html_parsing/                 # libxml2 DOM cleaning & metadata extraction
+│   ├── html_parsing/                 # libxml2 DOM/table cleaning & text metadata extraction
 │   ├── web_scraping/                 # Concurrent libcurl worker pool & search clients
 │   ├── sentiment_analysis/           # Cached VADER lexicon sentiment scorer
 │   ├── pattern_analysis/             # Entity, metric, and takeaway extraction
@@ -59,63 +79,27 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-## Usage
+## Full CLI Reference
 
-```bash
-./build/cscrape [options] [query]
-```
+### General, Config & Diagnostic Options
+- `-i, --interactive`: Launch guided interactive setup wizard (auto-starts when run with no args on a TTY)
+- `--doctor`: Verify Apple Metal/MLX, `zlib` PDF support, VADER cache, LLM server/CLI, and loaded config files
+- `--init-config`: Create starter config at `~/.config/cscrape/config` (or `$XDG_CONFIG_HOME/cscrape/config`)
+- `--no-config`: Skip reading `~/.config/cscrape/config` and `./.cscraperc`
+- `-q, --query <text>`: Search query or focus topic (or pass positional words)
+- `-n, --limit <count>` / `-j, --concurrency <n>` / `-t, --timeout <sec>`: Search limit (`10`), worker count (`6`), timeout (`15s`)
+- `--rank-gpu` / `--dedup-threshold <x>` / `--gpu-info`: Metal GPU relevance ranking, duplicate cutoff (`0.85`), and device info
 
-### General & Search Options
-- `-q, --query <text>`: Search query (or pass as positional argument)
-- `-n, --limit <count>`: Maximum search results to fetch (default: `10`)
-- `-j, --concurrency <n>`: Concurrent HTTP workers (default: `6`)
-- `-t, --timeout <sec>`: Per-request timeout in seconds (default: `15`)
-- `--lexicon <path>`: Custom path to VADER lexicon file or cache location
-- `--rank-gpu`: Re-rank results by Metal GPU query relevance
-- `--dedup-threshold <x>`: Near-duplicate cosine similarity threshold `[0..1]` (default: `0.85`)
-- `--gpu-info`: Print Apple Metal / MLX GPU device info and exit
-- `--md` / `--md-out <file.md>`: Emit or save raw Markdown report
-- `--show-all` / `-v, --verbose` / `--no-color`: Control terminal Markdown UI verbosity and ANSI colors
-- `--jsonl` / `-o, --out <file.jsonl>`: Emit or save ML-ready JSONL records
-
-### Document Intelligence, Filing & Export Options
-- `--extract`: Enable structured citation, verbatim quote verification & change-tracking mode
-- `--filing <path>`: Ingest local PDF/HTML/TXT/MD filing or directory (repeatable)
-- `--url <url>`: Fetch direct document URL or PDF (repeatable)
-- `--search`: Also run web search when `--filing` or `--url` is provided
-- `--filter <regex>`: Pre-filter filing chunks by keyword/regex (repeatable)
-- `--max-chunks <n>`: Max pre-filtered chunks sent to LLM (default: `24`)
-- `--chunk-chars <n>`: Target chunk size in chars (default: `1800`)
-- `--csv <file.csv>`: Export structured findings table to CSV
-- `--xlsx <file.xlsx>`: Export multi-sheet Excel workbook (`Findings`, `Alerts`, `Sources`)
-- `--baseline <file.json>`: Compare against prior snapshot for change-detection alerts
-- `--save-snapshot <file>`: Save current snapshot JSON for future diffs
+### Document Intelligence, Diffs & Exports
+- `--extract`: Enable structured citation verification, pre-filtering & change tracking (auto-enabled by local files, `--vs`, `--export`, `--csv`, `--xlsx`)
+- `--filing <path>` / `--url <url>`: Ingest local files/directories or direct URLs (also auto-detected positionally)
+- `--vs <path>` / `--baseline <file.json>`: Compare current run against a prior folder, file, or `.json` snapshot
+- `--preset <name>`: Expand built-in filter regex (`regulatory`, `financial`, `risk`, `tech`)
+- `--filter <regex>` / `--max-chunks <n>` / `--chunk-chars <n>`: Custom C++ pre-filtering (`24` chunks, `1800` chars)
+- `--export <prefix|dir>`: Export `.csv`, `_alerts.csv`, `.xlsx`, `.md`, `.jsonl`, and `.snapshot.json` bundle
+- `--csv <file>` / `--alerts-csv <file>` / `--xlsx <file>` / `--save-snapshot <file>` / `--md` / `--md-out <file>` / `--jsonl` / `-o <file>`
+- `--show-all` / `-v, --verbose` / `--no-color`: Terminal Markdown UI controls
 
 ### LLM Options
-- `--llm <model>`: Model identifier (e.g., `mlx-community/Qwen2.5-3B-Instruct-4bit`)
-- `--llm-url <url>`: Override LLM endpoint URL (default: `http://127.0.0.1:8080/v1/chat/completions`)
-- `--llm-provider <p>`: Backend mode: `auto`, `mlx-server`, `mlx-cli`, `ollama`, or `openai`
-- `--llm-max-tokens <n>`: Max generation tokens (default: `650`)
-- `--mlx-cli <bin>` / `--mlx-python <path>` / `--llm-api-key <key>`: Override `mlx_lm.generate` path or API key
-
-## Examples
-
-```bash
-# 1. Inspect Apple Silicon Metal / MLX device info
-./build/cscrape --gpu-info
-
-# 2. Run structured offline filing diff & export CSV + Excel on included sample filings
-./build/cscrape --extract --filing data/sample/q1_filings --save-snapshot /tmp/q1_snap.json \
-  --filter "loss ratio|solvency|cyber"
-./build/cscrape --extract --filing data/sample/q2_filings --baseline /tmp/q1_snap.json \
-  --csv /tmp/findings.csv --xlsx /tmp/report.xlsx
-
-# 3. Run real-data SEC / Federal Register comparison with local MLX LLM
-./build/cscrape --extract --filing data/real/2026_current \
-  --baseline data/real/baseline_2025.json \
-  --llm-provider mlx-cli --llm mlx-community/Qwen2.5-3B-Instruct-4bit \
-  --csv /tmp/real_findings.csv --xlsx /tmp/real_report.xlsx
-
-# 4. Web search + Metal GPU ranking + JSONL export
-./build/cscrape --limit 8 --rank-gpu --out /tmp/results.jsonl "apple mlx metal"
-```
+- `--llm <model>` / `--llm-provider <auto|mlx-server|mlx-cli|ollama|openai>` / `--llm-url <url>` / `--llm-max-tokens <n>`
+- `--mlx-cli <bin>` / `--mlx-python <path>` / `--llm-api-key <key>`

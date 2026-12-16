@@ -81,13 +81,12 @@ add_subdirectory(src/metal_ml)
 add_subdirectory(src/pattern_analysis)
 add_subdirectory(src/llm_backend)
 add_subdirectory(src/intel)
+add_subdirectory(src/app)
 
 add_executable(cscrape src/app/main.cpp)
 target_include_directories(cscrape PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cscrape PRIVATE
-    sentiment_analysis
-    metal_ml
-    doc_intel
+    app_cli
     Threads::Threads
     cscrape_warnings
 )

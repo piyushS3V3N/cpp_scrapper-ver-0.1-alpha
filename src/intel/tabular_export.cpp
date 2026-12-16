@@ -209,6 +209,17 @@ std::string build_worksheet_xml(
     return oss.str();
 }
 
+bool write_binary_file(const std::filesystem::path& path, std::string_view content) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::trunc | std::ios::binary);
+    if (!ofs.is_open()) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return ofs.good();
+}
+
 } // namespace
 
 std::string serialize_findings_csv(const std::vector<ExtractedFinding>& findings) {
@@ -303,14 +314,13 @@ std::string serialize_intel_report_json(
 bool write_findings_csv_file(
     const std::vector<ExtractedFinding>& findings,
     const std::filesystem::path& path) {
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-    std::ofstream ofs(path, std::ios::trunc | std::ios::binary);
-    if (!ofs.is_open()) return false;
-    ofs << serialize_findings_csv(findings);
-    return ofs.good();
+    return write_binary_file(path, serialize_findings_csv(findings));
+}
+
+bool write_change_alerts_csv_file(
+    const std::vector<ChangeAlert>& alerts,
+    const std::filesystem::path& path) {
+    return write_binary_file(path, serialize_change_alerts_csv(alerts));
 }
 
 bool write_intel_xlsx_file(
@@ -318,10 +328,6 @@ bool write_intel_xlsx_file(
     const IntelReport& report,
     const std::vector<ScrapedRecord>& records,
     const std::filesystem::path& path) {
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
 
     const std::vector<std::string> finding_headers = {
         "Key Date", "Issuer", "Domain", "Topic",
@@ -480,10 +486,7 @@ bool write_intel_xlsx_file(
     };
 
     const std::string zip_bytes = build_store_zip(entries);
-    std::ofstream ofs(path, std::ios::trunc | std::ios::binary);
-    if (!ofs.is_open()) return false;
-    ofs.write(zip_bytes.data(), static_cast<std::streamsize>(zip_bytes.size()));
-    return ofs.good();
+    return write_binary_file(path, zip_bytes);
 }
 
 } // namespace intel

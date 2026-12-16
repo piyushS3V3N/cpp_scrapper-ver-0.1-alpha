@@ -23,9 +23,7 @@ endif()
 add_executable(cscrape_tests test_main.cpp)
 target_include_directories(cscrape_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(cscrape_tests PRIVATE
-    sentiment_analysis
-    metal_ml
-    doc_intel
+    app_cli
     cscrape_warnings
     GTest::gtest_main
 )

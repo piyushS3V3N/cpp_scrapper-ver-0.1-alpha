@@ -26,6 +26,11 @@ bool write_findings_csv_file(
     const std::vector<ExtractedFinding>& findings,
     const std::filesystem::path& path);
 
+/// Writes change-detection alerts to a .csv file.
+bool write_change_alerts_csv_file(
+    const std::vector<ChangeAlert>& alerts,
+    const std::filesystem::path& path);
+
 /// Writes a native multi-sheet Excel (.xlsx) OOXML workbook with three worksheets:
 /// 1) Findings (key date, issuer, domain, topic, impact, quote, verification, source)
 /// 2) Change Alerts (severity, category, summary, previous vs current, quote, source)

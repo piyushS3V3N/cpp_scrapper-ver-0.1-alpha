@@ -599,3 +599,87 @@ ExtractedDocument extract_document_from_html(std::string_view html_content) {
     doc_out.word_count = count_words(doc_out.text);
     return doc_out;
 }
+
+ExtractedDocument extract_document_from_text(
+    std::string_view text_content,
+    std::string_view fallback_title) {
+    ExtractedDocument doc_out;
+
+    auto trim_sv = [](std::string_view sv) {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        return sv;
+    };
+    auto starts_with_ci = [](std::string_view hay, std::string_view pfx) {
+        if (hay.size() < pfx.size()) return false;
+        return std::equal(pfx.begin(), pfx.end(), hay.begin(), [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+        });
+    };
+    auto find_iso_date = [](std::string_view line) -> std::string {
+        if (line.size() < 10) return {};
+        for (std::size_t i = 0; i + 10 <= line.size(); ++i) {
+            auto is_d = [&](std::size_t off) {
+                return std::isdigit(static_cast<unsigned char>(line[i + off])) != 0;
+            };
+            if (i > 0 && std::isdigit(static_cast<unsigned char>(line[i - 1]))) continue;
+            if (i + 10 < line.size() && std::isdigit(static_cast<unsigned char>(line[i + 10]))) continue;
+            if (is_d(0) && is_d(1) && is_d(2) && is_d(3) &&
+                line[i + 4] == '-' && is_d(5) && is_d(6) &&
+                line[i + 7] == '-' && is_d(8) && is_d(9)) {
+                const std::string_view yr = line.substr(i, 4);
+                if (yr.rfind("19", 0) == 0 || yr.rfind("20", 0) == 0) {
+                    return std::string(line.substr(i, 10));
+                }
+            }
+        }
+        return {};
+    };
+
+    const std::string_view trimmed = trim_sv(text_content);
+    doc_out.text = std::string(trimmed);
+    doc_out.word_count = count_words(doc_out.text);
+
+    std::size_t pos = 0;
+    std::size_t line_idx = 0;
+    while (pos < trimmed.size()) {
+        std::size_t nl = trimmed.find('\n', pos);
+        if (nl == std::string_view::npos) nl = trimmed.size();
+        const std::string_view line = trim_sv(trimmed.substr(pos, nl - pos));
+        pos = nl + 1;
+        if (line.empty()) continue;
+
+        if (line.front() == '#') {
+            std::size_t hashes = 0;
+            while (hashes < line.size() && line[hashes] == '#') ++hashes;
+            const std::string_view htext = trim_sv(line.substr(hashes));
+            if (!htext.empty()) {
+                if (hashes == 1 && doc_out.title.empty()) {
+                    doc_out.title = std::string(htext);
+                }
+                if (doc_out.headings.size() < 20) {
+                    doc_out.headings.push_back(std::string(htext));
+                }
+            }
+        } else if (starts_with_ci(line, "title:") && doc_out.title.empty()) {
+            const std::string_view val = trim_sv(line.substr(6));
+            if (!val.empty()) doc_out.title = std::string(val);
+        } else if (line_idx == 0 && doc_out.title.empty() && line.size() <= 160 &&
+                   line.back() != '.' && line.front() != '-' && line.front() != '*') {
+            doc_out.title = std::string(line);
+        }
+
+        if (doc_out.published_at.empty() && line_idx < 30) {
+            if (const std::string dt = find_iso_date(line); !dt.empty()) {
+                doc_out.published_at = dt;
+            }
+        }
+        ++line_idx;
+    }
+
+    if (doc_out.title.empty() && !fallback_title.empty()) {
+        doc_out.title = std::string(fallback_title);
+    }
+    return doc_out;
+}
