@@ -178,6 +178,15 @@ TEST(HtmlParsingTest, ExtractsDocumentTextMetadataAndFallbackTitle) {
     const ExtractedDocument empty_doc = extract_document_from_html("");
     EXPECT_EQ(empty_doc.word_count, 0u);
     EXPECT_TRUE(empty_doc.text.empty());
+
+    // Declared ISO-8859-1 charset and undeclared Latin-1 bytes should decode cleanly to UTF-8.
+    const ExtractedDocument meta_latin1 = extract_document_from_html(
+        "<html><head><meta charset=\"iso-8859-1\"></head><body><p>Caf\xE9</p></body></html>");
+    EXPECT_NE(meta_latin1.text.find("Café"), std::string::npos);
+
+    const ExtractedDocument raw_latin1 = extract_document_from_html(
+        "<html><body><p>Caf\xE9</p></body></html>");
+    EXPECT_NE(raw_latin1.text.find("Café"), std::string::npos);
 }
 
 TEST(SentimentAnalysisTest, ScoresPositiveNegativeAndNeutralText) {

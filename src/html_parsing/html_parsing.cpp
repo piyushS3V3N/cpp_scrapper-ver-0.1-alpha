@@ -265,6 +265,91 @@ std::string eval_first_text(xmlXPathContextPtr ctx, const char* xpath_expr) {
     return node_text(obj->nodesetval->nodeTab[0]);
 }
 
+bool is_valid_utf8(std::string_view sv) noexcept {
+    std::size_t i = 0;
+    while (i < sv.size()) {
+        const auto b0 = static_cast<unsigned char>(sv[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= sv.size()) return false;
+            const auto b1 = static_cast<unsigned char>(sv[i + 1]);
+            if (b1 < 0x80u || b1 > 0xBFu) return false;
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= sv.size()) return false;
+            const auto b1 = static_cast<unsigned char>(sv[i + 1]);
+            const auto b2 = static_cast<unsigned char>(sv[i + 2]);
+            if (b1 < 0x80u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu) return false;
+            if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
+            if (b0 == 0xEDu && b1 > 0x9Fu) return false; // UTF-16 surrogate
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= sv.size()) return false;
+            const auto b1 = static_cast<unsigned char>(sv[i + 1]);
+            const auto b2 = static_cast<unsigned char>(sv[i + 2]);
+            const auto b3 = static_cast<unsigned char>(sv[i + 3]);
+            if (b1 < 0x80u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu || b3 < 0x80u || b3 > 0xBFu) {
+                return false;
+            }
+            if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
+            if (b0 == 0xF4u && b1 > 0x8Fu) return false; // > U+10FFFF
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || hay.size() < needle.size()) return false;
+    return std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                       [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       }) != hay.end();
+}
+
+bool has_meta_charset_declaration(std::string_view html) noexcept {
+    const std::string_view head_slice = html.substr(0, std::min<std::size_t>(html.size(), 8192));
+    std::size_t pos = 0;
+    while (pos < head_slice.size()) {
+        const std::size_t lt = head_slice.find('<', pos);
+        if (lt == std::string_view::npos) break;
+        const std::size_t gt = head_slice.find('>', lt + 1);
+        if (gt == std::string_view::npos) break;
+        const std::string_view tag = head_slice.substr(lt, gt - lt + 1);
+        if ((contains_ci(tag, "<meta") && contains_ci(tag, "charset")) ||
+            (contains_ci(tag, "<?xml") && contains_ci(tag, "encoding"))) {
+            return true;
+        }
+        pos = gt + 1;
+    }
+    return false;
+}
+
+const char* infer_html_encoding(std::string_view html) noexcept {
+    // Let libxml2 handle explicit UTF-16/UTF-32 BOMs and explicit <meta charset=...> tags.
+    if (html.size() >= 3 &&
+        static_cast<unsigned char>(html[0]) == 0xEFu &&
+        static_cast<unsigned char>(html[1]) == 0xBBu &&
+        static_cast<unsigned char>(html[2]) == 0xBFu) {
+        return "UTF-8";
+    }
+    if (html.size() >= 2 &&
+        ((static_cast<unsigned char>(html[0]) == 0xFEu && static_cast<unsigned char>(html[1]) == 0xFFu) ||
+         (static_cast<unsigned char>(html[0]) == 0xFFu && static_cast<unsigned char>(html[1]) == 0xFEu))) {
+        return nullptr;
+    }
+    if (has_meta_charset_declaration(html)) {
+        return nullptr;
+    }
+    return is_valid_utf8(html) ? "UTF-8" : "ISO-8859-1";
+}
+
 UniqueXmlDoc parse_html_doc(std::string_view html_content) {
     if (html_content.empty() ||
         html_content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
@@ -274,7 +359,7 @@ UniqueXmlDoc parse_html_doc(std::string_view html_content) {
         html_content.data(),
         static_cast<int>(html_content.size()),
         nullptr,
-        nullptr,
+        infer_html_encoding(html_content),
         HTML_PARSE_NOWARNING | HTML_PARSE_NOERROR | HTML_PARSE_NONET));
 }
 
