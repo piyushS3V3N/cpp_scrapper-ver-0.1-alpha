@@ -1,42 +1,106 @@
-# `cscrape` — High-Throughput C++20 Web & Document Intelligence Engine
+# `cscrape` — C++20 Web & Document Intelligence CLI
 [![CMake](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml/badge.svg)](https://github.com/piyushS3V3N/cpp_scrapper-ver-0.1-alpha/actions/workflows/cmake.yml)
 
-A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated deduplication, and structured document intelligence pipeline. It fetches web pages concurrently with `libcurl`, parses HTML, plain text/Markdown, and compressed PDFs (`FlateDecode` via `zlib`) into semantic chunks, pre-filters chunks in C++ before LLM inference, enforces verbatim source citations, detects quarter-over-quarter changes directly across folders or JSON snapshots, and exports CSV, native multi-sheet `.xlsx` workbooks, JSONL, and ANSI Markdown reports.
+`cscrape` is a high-throughput C++20 web scraping, local PDF/HTML document intelligence, and change-tracking CLI with optional Apple Metal GPU acceleration (`mlx`), SQLite FTS5 indexing, verbatim citation verification, and multi-format export (`Markdown`, `JSONL`, `CSV`, and native `.xlsx`).
 
-## Quick Start (Zero-Ceremony CLI)
+> **Looking for detailed examples and recipes?** Read the full step-by-step **[How-To & Usage Guide (`USAGE.md`)](USAGE.md)**.
+
+---
+
+## Quick Start
 
 ```bash
-# Guided interactive mode (prompts for search, local analysis, or A-vs-B comparison)
+# 1. Interactive wizard (prompts for search, local analysis, or A-vs-B comparison)
 ./build/cscrape
 
-# Check Metal GPU, zlib PDF support, VADER cache & LLM endpoints
+# 2. Check environment (GPU/MLX, zlib PDF support, VADER cache, LLM endpoints)
 ./build/cscrape --doctor
 
-# Smart positional args: files/folders and URLs are auto-detected (no --filing/--url needed)
-./build/cscrape data/sample/q2_2026
-./build/cscrape https://example.com/filing.pdf --export /tmp/filing_out
+# 3. Web search + sentiment + GPU relevance ranking
+./build/cscrape "apple mlx metal" --rank-gpu
 
-# One-command period comparison & full export bundle (.csv, _alerts.csv, .xlsx, .md, .jsonl, .snapshot.json)
-./build/cscrape data/sample/q2_2026 --vs data/sample/q1_2026 --preset regulatory --export /tmp/q2_report
+# 4. Analyze local PDF/HTML/TXT filings (auto-detected positionally)
+./build/cscrape data/sample/q2_2026 --preset regulatory
 
-# Save preferred LLM / filter defaults once (~/.config/cscrape/config)
-./build/cscrape --init-config
+# 5. Compare two periods in one command & export CSV, Excel, Markdown, JSONL & Snapshot
+./build/cscrape data/sample/q2_2026 --vs data/sample/q1_2026 --export /tmp/q2_report
 ```
 
-## Features
+---
 
-- **Smart Positional Auto-Detection & Guided Mode (`-i` / `--interactive`)**: Pass local files, directories, `https://...` URLs, or search terms directly without verbose flags; or launch `./build/cscrape` in a terminal for a guided setup wizard that prints the reusable CLI equivalent.
-- **One-Command Corpus Comparison (`--vs <path>`)**: Compare current documents directly against a prior directory, file, or saved `.json` snapshot without a manual two-step snapshot workflow.
-- **One-Shot Multi-Format Export (`--export <prefix|dir>`)**: Writes `.csv` findings, `_alerts.csv` change alerts, native 3-sheet OpenXML `.xlsx` (`Findings`, `Change Alerts`, `Sources & Stats`), `.md`, `.jsonl`, and `.snapshot.json` in a single flag (individual flags always override).
-- **Domain Filter Presets (`--preset`)**: Built-in C++ pre-filter patterns (`regulatory`, `financial`, `risk`, `tech`) alongside custom `--filter` regexes to cut LLM prompt tokens and isolate high-signal clauses before inference.
-- **Persistent Config & Environment Readiness (`--doctor`, `--init-config`)**: Load defaults automatically from `~/.config/cscrape/config` and `./.cscraperc` (disable with `--no-config`), and verify GPU, `zlib` PDF decompression, VADER lexicon cache, and LLM endpoints in one check.
-- **Concurrent Web & Compressed PDF Ingestion**: Bounded worker pool over RAII `libcurl` handles, `libxml2` DOM/table cleanup, plain-text/Markdown title & date extraction, and in-process `FlateDecode` PDF text extraction.
-- **Verbatim Citation Verifier Gate & Apple Silicon Metal GPU (`mlx`)**: Validates every LLM-extracted `verbatim_quote` against ingested source text in C++, computes GPU L2-normalized similarity/dedup on Apple Silicon (`libmlx`), and scores VADER sentiment locally.
+## Key Capabilities
+
+- **Zero-Ceremony CLI**: Auto-detects local files/folders (`--filing`) and HTTP URLs (`--url`) positionally, offers `--vs` one-command diffs, `--export` multi-format bundles, built-in `--preset` filters (`regulatory`, `financial`, `risk`, `tech`), `~/.config/cscrape/config` defaults, and an interactive setup wizard (`-i`).
+- **Temporal Chain Tracking (`cscrape chain track`)**: Archives SHA-256 deduplicated document versions in `.cscrape/chain.db` + `.cscrape/corpus/`, diffs `v_{n-1} -> v_n`, classifies metric trajectories, and flags `>2σ` or direction-reversal anomalies.
+- **Cross-Document Impact Propagation (`cscrape impact`)**: Indexes a corpus in `.cscrape/corpus.db` (SQLite FTS5) and maps circular/section overlaps, shared defined terms, and conflicting numeric thresholds into `impact_graph.json` and `impact_report.md`.
+- **Deterministic Relevance Prefilter (`cscrape prefilter`)**: Splits documents by section numbering (`1.1`, `3.2(b)`, `Annexure A`, `Part II`) and ranks sections using pure C++ TF-IDF cosine similarity, sector trigger regexes, and numeric relevance with zero LLM calls.
+- **Citation Provenance & Stale Audit (`cscrape verify --provenance`)**: Records `page`, `paragraph`, `char_offset`, `sha256` hash, timestamp, and confidence for every claim; re-verifies existing JSONL reports and flags modified sources as `STALE`.
+- **Batch Pipeline & KV Pooling (`cscrape batch`, `cscrape bench-kv`)**: Runs parallel CPU extraction/prefiltering, single-context persistent KV buffer pooling & HTTP prompt-prefix reuse, corrupt-PDF error isolation (`errors.jsonl`), and Excel/JSONL/Markdown export.
+
+---
+
+## Subcommands Cheat Sheet
+
+| Command | Purpose |
+| --- | --- |
+| `cscrape [options] <query\|path\|url>` | Web search, URL/filing extraction, `--vs` diffing, and `--export` bundles |
+| `cscrape chain track <url_or_dir>` | Multi-version SQLite tracking, pairwise diffs, trend & anomaly detection |
+| `cscrape impact <new_doc> --corpus <dir>` | FTS5 corpus indexing + dependency/contradiction graph generation |
+| `cscrape prefilter <doc> --sectors ...` | Pure-C++ section splitting & TF-IDF/regex top-K filtering (no LLM) |
+| `cscrape verify --provenance <jsonl>` | Chain-of-custody verification & `STALE` source audit |
+| `cscrape batch --source <dir>` | Parallel + Metal batch orchestration with `.xlsx` / `.jsonl` / `.md` output |
+| `cscrape bench-kv [--docs 30]` | Benchmark KV-cache buffer pool & prefix reuse memory ratio |
+
+See **[USAGE.md](USAGE.md)** for full flags, JSON profile schemas, LLM setup (`mlx-lm`, `llama-server`, `ollama`), and config options.
+
+---
+
+## Prerequisites & Building
+
+### macOS (Homebrew)
+
+```bash
+brew install cmake curl libxml2 zlib sqlite pkgconf mlx mlx-lm
+```
+
+Or install directly from the included formula:
+
+```bash
+brew install --HEAD ./Formula/cscrape.rb
+```
+
+### Ubuntu / Debian
+
+```bash
+sudo apt update
+sudo apt install -y cmake g++ libcurl4-openssl-dev libxml2-dev zlib1g-dev libsqlite3-dev pkg-config
+```
+
+### Build & Run Tests
+
+```bash
+# Optimized Release build (no sanitizer runtime dependencies)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# Debug build with Address + UndefinedBehavior Sanitizers
+cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
+cmake --build build-debug -j
+
+# Generate Doxygen HTML documentation (outputs to docs/api/index.html)
+doxygen Doxyfile
+# or via CMake: cmake --build build --target docs
+```
+
+---
 
 ## Repository Layout
 
 ```text
 ├── CMakeLists.txt
+├── Doxyfile                          # Doxygen configuration outputting to docs/api/
+├── USAGE.md                          # Complete how-to workflows, recipes & CLI reference
 ├── Formula/cscrape.rb                # Homebrew formula for macOS arm64
 ├── src/
 │   ├── app/                          # CLI entry point, subcommands, presets, wizard & --doctor
@@ -62,67 +126,3 @@ A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated de
     ├── CMakeLists.txt
     └── test_main.cpp                 # GoogleTest unit & integration suite
 ```
-
-## Subcommands
-
-```bash
-cscrape chain track <url_or_dir> [--interval weekly] [--versions N]
-cscrape impact <new_doc.pdf> --corpus ./circulars/ [--output ./out_dir]
-cscrape prefilter <doc.pdf> --sectors "NBFC,Payments" [--profile ./profile.json] [--top-k 5]
-cscrape verify --provenance <report.jsonl> [--corpus ./circulars/] [--output provenance_audit.jsonl]
-cscrape batch --source ./inbox/ [--corpus ./circulars/] [--sectors "NBFC"] [--output ./reports/]
-cscrape bench-kv [--docs 30]
-```
-
-## Prerequisites
-
-### macOS (Homebrew)
-
-```bash
-brew install cmake curl libxml2 zlib sqlite pkgconf mlx mlx-lm
-```
-
-### Ubuntu / Debian
-
-```bash
-sudo apt update
-sudo apt install -y cmake g++ libcurl4-openssl-dev libxml2-dev zlib1g-dev libsqlite3-dev pkg-config
-```
-
-## Building & Testing
-
-```bash
-# Release build (optimized, no sanitizer runtime dependencies)
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-
-# Debug build with ASan + UBSan
-cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
-cmake --build build-debug -j
-```
-
-## Full CLI Reference
-
-### General, Config & Diagnostic Options
-- `-i, --interactive`: Launch guided interactive setup wizard (auto-starts when run with no args on a TTY)
-- `--doctor`: Verify Apple Metal/MLX, `zlib` PDF support, VADER cache, LLM server/CLI, and loaded config files
-- `--init-config`: Create starter config at `~/.config/cscrape/config` (or `$XDG_CONFIG_HOME/cscrape/config`)
-- `--no-config`: Skip reading `~/.config/cscrape/config` and `./.cscraperc`
-- `-q, --query <text>`: Search query or focus topic (or pass positional words)
-- `-n, --limit <count>` / `-j, --concurrency <n>` / `-t, --timeout <sec>`: Search limit (`10`), worker count (`6`), timeout (`15s`)
-- `--rank-gpu` / `--dedup-threshold <x>` / `--gpu-info`: Metal GPU relevance ranking, duplicate cutoff (`0.85`), and device info
-
-### Document Intelligence, Diffs & Exports
-- `--extract`: Enable structured citation verification, pre-filtering & change tracking (auto-enabled by local files, `--vs`, `--export`, `--csv`, `--xlsx`)
-- `--filing <path>` / `--url <url>`: Ingest local files/directories or direct URLs (also auto-detected positionally)
-- `--vs <path>` / `--baseline <file.json>`: Compare current run against a prior folder, file, or `.json` snapshot
-- `--preset <name>`: Expand built-in filter regex (`regulatory`, `financial`, `risk`, `tech`)
-- `--filter <regex>` / `--max-chunks <n>` / `--chunk-chars <n>`: Custom C++ pre-filtering (`24` chunks, `1800` chars)
-- `--export <prefix|dir>`: Export `.csv`, `_alerts.csv`, `.xlsx`, `.md`, `.jsonl`, and `.snapshot.json` bundle
-- `--csv <file>` / `--alerts-csv <file>` / `--xlsx <file>` / `--save-snapshot <file>` / `--md` / `--md-out <file>` / `--jsonl` / `-o <file>`
-- `--show-all` / `-v, --verbose` / `--no-color`: Terminal Markdown UI controls
-
-### LLM Options
-- `--llm <model>` / `--llm-provider <auto|mlx-server|mlx-cli|ollama|openai>` / `--llm-url <url>` / `--llm-max-tokens <n>`
-- `--mlx-cli <bin>` / `--mlx-python <path>` / `--llm-api-key <key>`
