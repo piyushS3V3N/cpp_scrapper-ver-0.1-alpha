@@ -11,9 +11,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(CURL REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(SQLite3 REQUIRED)
 find_package(ZLIB QUIET)
 option(ENABLE_WARNINGS "Enable strict compiler warnings" ON)
-option(ENABLE_SANITIZERS "Enable ASan and UBSan" ON)
+option(ENABLE_SANITIZERS "Enable ASan and UBSan (disabled automatically in Release)" OFF)
 option(ENABLE_CLANG_TIDY "Enable clang-tidy during build" OFF)
 option(CSCRAPE_ENABLE_MLX "Enable Apple Metal GPU acceleration via mlx-c" ON)
 set(CSCRAPE_HAS_MLX OFF)
@@ -24,7 +25,7 @@ if(ENABLE_WARNINGS)
 endif()
 
 # 2. Sanitizers (Address + Undefined Behavior)
-if(ENABLE_SANITIZERS)
+if(ENABLE_SANITIZERS AND NOT CMAKE_BUILD_TYPE STREQUAL "Release")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=address,undefined)
 endif()
@@ -74,6 +75,12 @@ else()
     target_compile_options(cscrape_warnings INTERFACE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(cscrape_sqlite INTERFACE)
+target_link_libraries(cscrape_sqlite INTERFACE ${SQLite3_LIBRARIES})
+if(NOT APPLE AND SQLite3_INCLUDE_DIRS AND NOT SQLite3_INCLUDE_DIRS STREQUAL "/usr/include")
+    target_include_directories(cscrape_sqlite INTERFACE ${SQLite3_INCLUDE_DIRS})
+endif()
+
 add_subdirectory(src/html_parsing)
 add_subdirectory(src/web_scraping)
 add_subdirectory(src/sentiment_analysis)
@@ -81,15 +88,24 @@ add_subdirectory(src/metal_ml)
 add_subdirectory(src/pattern_analysis)
 add_subdirectory(src/llm_backend)
 add_subdirectory(src/intel)
+add_subdirectory(src/prefilter)
+add_subdirectory(src/chain)
+add_subdirectory(src/impact)
+add_subdirectory(src/provenance)
+add_subdirectory(src/metal_batch)
+add_subdirectory(src/batch)
 add_subdirectory(src/app)
 
 add_executable(cscrape src/app/main.cpp)
 target_include_directories(cscrape PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cscrape PRIVATE
     app_cli
+    batch_runner
     Threads::Threads
     cscrape_warnings
 )
+
+install(TARGETS cscrape RUNTIME DESTINATION bin)
 
 enable_testing()
 add_subdirectory(tests)

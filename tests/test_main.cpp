@@ -1,14 +1,21 @@
 #include "app/cli_helpers.h"
+#include "batch/batch_runner.h"
+#include "chain/chain_tracker.h"
+#include "common/sha256.h"
+#include "impact/impact_engine.h"
 #include "intel/intel_engine.h"
 #include "intel/pdf_parser.h"
 #include "intel/tabular_export.h"
 #include "html_parsing/html_parsing.h"
 #include "common/json_mini.h"
 #include "llm_backend/llm_backend.h"
+#include "metal_batch/metal_batch.h"
 #include "ui/markdown_ui.h"
 #include "metal_ml/metal_ml.h"
 #include "common/ml_export.h"
 #include "pattern_analysis/pattern_analysis.h"
+#include "prefilter/section_prefilter.h"
+#include "provenance/provenance.h"
 #include "sentiment_analysis/sentiment_analysis.h"
 #include "web_scraping/web_scraping.h"
 
@@ -1048,6 +1055,314 @@ TEST(CliHelpersTest, SmartPositionalArgsExportBundlesPresetsAndConfig) {
     std::string b2 = "nonexistent_preset";
     char* bad_argv[] = {a0.data(), a1.data(), b1.data(), b2.data()};
     EXPECT_FALSE(cli::parse_args(4, bad_argv).has_value());
+}
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(std::filesystem::path p) : dir(std::move(p)) {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::string build_multi_page_test_pdf(
+    const std::string& title,
+    const std::vector<std::vector<std::string>>& page_lines) {
+    auto esc_pdf = [](std::string_view s) {
+        std::string out;
+        for (char c : s) {
+            if (c == '(' || c == ')' || c == '\\') out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
+
+    std::ostringstream oss;
+    oss << "%PDF-1.4\n"
+        << "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        << "2 0 obj\n<< /Type /Pages /Count " << page_lines.size() << " >>\nendobj\n"
+        << "3 0 obj\n<< /Title (" << esc_pdf(title) << ") >>\nendobj\n";
+
+    std::size_t obj_id = 4;
+    for (const auto& lines : page_lines) {
+        oss << obj_id++ << " 0 obj\n<< /Length 256 >>\nstream\nBT\n";
+        double y = 760.0;
+        for (const auto& ln : lines) {
+            oss << "/F1 11 Tf 40 " << static_cast<int>(y) << " Td (" << esc_pdf(ln) << ") Tj\n";
+            y -= 16.0;
+        }
+        oss << "ET\nendstream\nendobj\n";
+    }
+    oss << "%%EOF\n";
+    return oss.str();
+}
+
+void write_bytes_file(const std::filesystem::path& p, std::string_view bytes) {
+    std::error_code ec;
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+TEST(Sha256Test, ComputesStandardNistVectors) {
+    EXPECT_EQ(
+        common::sha256_hex(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(
+        common::sha256_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+TEST(PrefilterTest, SplitsIndianRegulatorySectionsScoresTfidfUnderTwoSeconds) {
+    TempDirGuard root(std::filesystem::temp_directory_path() / "cscrape_gtest_prefilter");
+
+    // Construct a 40-page PDF with Indian regulatory sections ("1.1", "3.2(b)", "Annexure A", "Part II")
+    std::vector<std::vector<std::string>> pages(40);
+    for (std::size_t p = 0; p < 40; ++p) {
+        if (p == 0) {
+            pages[p] = {"Part I Governance Schedule", "1.1 Routine administrative filing instructions."};
+        } else if (p == 13) {
+            pages[p] = {
+                "3.2(b) NBFC Capital Adequacy and Net Owned Fund",
+                "NBFC companies shall maintain minimum CRAR of 15% and Net Owned Fund of Rs. 200 crore.",
+                "Liquidity Coverage Ratio threshold raised by 25 bps within 30 days."
+            };
+        } else if (p == 27) {
+            pages[p] = {
+                "Annexure A Digital Lending & NBFC Compliance",
+                "Scale Based Regulation requires Tier 1 NBFC reporting within 15 days of quarter end."
+            };
+        } else {
+            pages[p] = {
+                std::to_string(p + 1) + ".1 General Office Maintenance Clause",
+                "Archive schedules and stationery procurement records for administrative review."
+            };
+        }
+    }
+
+    const std::filesystem::path pdf_path = root.dir / "rbi_40page_master.pdf";
+    write_bytes_file(pdf_path, build_multi_page_test_pdf("RBI Master Direction 40 Pages", pages));
+
+    const auto res = prefilter::prefilter_document_file(pdf_path, {"NBFC"}, {}, 5);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_LE(res.top_sections.size(), 5u);
+    EXPECT_FALSE(res.top_sections.empty());
+    EXPECT_LT(res.elapsed_ms, 2000.0);
+    EXPECT_GT(res.top_sections[0].tfidf_cosine, 0.0);
+    EXPECT_EQ(res.top_sections[0].section.section_id, "3.2(b)");
+    EXPECT_EQ(res.top_sections[0].section.page, 14u);
+
+    const std::string jsonl = prefilter::serialize_prefilter_jsonl(res);
+    EXPECT_NE(jsonl.find("\"section_id\":\"3.2(b)\""), std::string::npos);
+    EXPECT_NE(jsonl.find("\"page\":14"), std::string::npos);
+}
+
+TEST(ChainTrackerTest, TracksFivePdfVersionsDetectsTrendAndAnomalyInSqlite) {
+    TempDirGuard root(std::filesystem::temp_directory_path() / "cscrape_gtest_chain");
+    const std::filesystem::path versions_dir = root.dir / "versions";
+    const std::filesystem::path state_dir = root.dir / ".cscrape";
+
+    const std::vector<std::string> crar_values = {"10%", "12%", "14%", "16%", "35%"};
+    for (std::size_t i = 0; i < crar_values.size(); ++i) {
+        const std::string pdf = build_multi_page_test_pdf(
+            "RBI NBFC CRAR v" + std::to_string(i + 1),
+            {{
+                "3.2(b) NBFC Capital Ratio Requirement",
+                "Minimum CRAR capital adequacy requirement stands at " + crar_values[i] + " under RBI circular."
+            }});
+        write_bytes_file(versions_dir / ("circular_v" + std::to_string(i + 1) + ".pdf"), pdf);
+    }
+
+    const auto rep = chain::track_document_chain(
+        versions_dir.string(), "weekly", 5, state_dir, nullptr);
+    ASSERT_TRUE(rep.ok) << rep.error;
+    EXPECT_EQ(rep.versions.size(), 5u);
+    EXPECT_EQ(rep.versions_ingested, 5u);
+    EXPECT_EQ(rep.transitions.size(), 4u);
+    EXPECT_TRUE(std::filesystem::exists(state_dir / "chain.db"));
+
+    // Verify all raw PDFs are archived by SHA-256 hash inside .cscrape/corpus/
+    for (const auto& v : rep.versions) {
+        EXPECT_TRUE(std::filesystem::exists(state_dir / "corpus" / (v.doc_hash + ".pdf")));
+    }
+
+    bool saw_anomaly = false;
+    for (const auto& t : rep.trends) {
+        EXPECT_EQ(t.trajectory, chain::TrajectoryType::MonotonicallyIncreasing);
+        if (t.anomaly_flagged && t.anomaly_version == 5) {
+            saw_anomaly = true;
+            EXPECT_GT(t.z_score, 2.0);
+        }
+    }
+    EXPECT_TRUE(saw_anomaly);
+
+    // Re-running on unchanged versions must be SHA-256 idempotent
+    const auto rep2 = chain::track_document_chain(
+        versions_dir.string(), "weekly", 5, state_dir, nullptr);
+    ASSERT_TRUE(rep2.ok);
+    EXPECT_EQ(rep2.versions_ingested, 0u);
+    EXPECT_EQ(rep2.versions.size(), 5u);
+
+    const std::string md = chain::render_chain_markdown_report(rep);
+    EXPECT_NE(md.find("ANOMALY"), std::string::npos);
+}
+
+TEST(ImpactPropagationTest, IndexesTwentyDocCorpusAndDetectsGraphEdgesAndContradictions) {
+    TempDirGuard root(std::filesystem::temp_directory_path() / "cscrape_gtest_impact");
+    const std::filesystem::path corpus_dir = root.dir / "corpus";
+    const std::filesystem::path state_dir = root.dir / ".cscrape";
+
+    for (int i = 1; i <= 20; ++i) {
+        std::vector<std::string> lines;
+        if (i == 3) {
+            lines = {
+                "RBI Master Direction RBI/2026-27/14 Implementation",
+                "Reporting of Digital Lending breaches shall not exceed 15 days under Net Owned Fund governance."
+            };
+        } else if (i == 11) {
+            lines = {
+                "SEBI Circular Integration",
+                "Payment Aggregator settlement escrow rules reference RBI/2026-27/14 compliance norms."
+            };
+        } else {
+            lines = {
+                "IFSCA Routine Circular #" + std::to_string(i),
+                "General administrative reporting procedures apply to registered intermediaries."
+            };
+        }
+        write_bytes_file(
+            corpus_dir / ("circular_" + std::to_string(i) + ".pdf"),
+            build_multi_page_test_pdf("Corpus Circular " + std::to_string(i), {lines}));
+    }
+
+    const std::filesystem::path new_doc = root.dir / "new_amendment.pdf";
+    write_bytes_file(new_doc, build_multi_page_test_pdf("RBI Amendment Circular", {{
+        "Amendment to RBI/2026-27/14",
+        "\"Net Owned Fund\" means paid-up equity plus free reserves under RBI guidelines.",
+        "Reporting of Digital Lending breaches shall not exceed 7 days across all regulated entities."
+    }}));
+
+    const auto rep = impact::analyze_cross_document_impact(new_doc, corpus_dir, state_dir, nullptr);
+    ASSERT_TRUE(rep.ok) << rep.error;
+    EXPECT_EQ(rep.corpus_docs_indexed, 20u);
+    EXPECT_TRUE(std::filesystem::exists(state_dir / "corpus.db"));
+    ASSERT_GE(rep.edges.size(), 1u);
+
+    bool saw_ref = false;
+    bool saw_contradiction = false;
+    for (const auto& e : rep.edges) {
+        if (e.relation == "CITES_SAME_REF" || e.relation == "SHARES_DEFINED_TERM") saw_ref = true;
+        if (e.relation == "CONTRADICTS_THRESHOLD") {
+            saw_contradiction = true;
+            EXPECT_EQ(e.to_filename, "circular_3.pdf");
+        }
+    }
+    EXPECT_TRUE(saw_ref);
+    EXPECT_TRUE(saw_contradiction);
+
+    const std::string graph_json = impact::serialize_impact_graph_json(rep);
+    EXPECT_NE(graph_json.find("CONTRADICTS_THRESHOLD"), std::string::npos);
+}
+
+TEST(ProvenanceVerifyTest, RecordsChainOfCustodyAndFlagsStaleWhenSourceChanges) {
+    TempDirGuard root(std::filesystem::temp_directory_path() / "cscrape_gtest_provenance");
+    const std::filesystem::path doc_path = root.dir / "rbi_nbfc.pdf";
+
+    const std::string v1_pdf = build_multi_page_test_pdf("RBI NBFC Rule", {
+        {"1.1 Scope", "This master circular applies to NBFC entities."},
+        {"3.2(b) Liquidity Reserve", "All Tier 1 NBFC entities shall hold 12.5% liquid asset buffer."}
+    });
+    write_bytes_file(doc_path, v1_pdf);
+
+    const auto loaded = common::load_local_document(doc_path);
+    ASSERT_TRUE(loaded.ok) << loaded.error;
+
+    const auto pr = provenance::verify_claim_against_document(
+        "Liquid asset buffer",
+        "All Tier 1 NBFC entities shall hold 12.5% liquid asset buffer.",
+        loaded,
+        "qwen3-8b.gguf",
+        {},
+        "2026-12-19T00:00:00Z");
+    EXPECT_EQ(pr.status, "VERIFIED");
+    EXPECT_EQ(pr.page, 2u);
+    EXPECT_EQ(pr.paragraph, "3.2(b)");
+    EXPECT_LT(pr.char_start, pr.char_end);
+    EXPECT_EQ(pr.version_hash, "sha256:" + loaded.sha256);
+    EXPECT_GE(pr.confidence, 0.99);
+
+    const std::filesystem::path report_jsonl = root.dir / "report.jsonl";
+    write_bytes_file(report_jsonl, provenance::serialize_provenance_jsonl({pr}));
+
+    // Re-verify while unchanged -> VERIFIED
+    const auto audit_fresh = provenance::reverify_report_provenance(report_jsonl, root.dir);
+    ASSERT_EQ(audit_fresh.size(), 1u);
+    EXPECT_EQ(audit_fresh[0].status, "VERIFIED");
+    EXPECT_EQ(audit_fresh[0].page, 2u);
+    EXPECT_EQ(audit_fresh[0].paragraph, "3.2(b)");
+
+    // Modify source document on disk -> re-verification must flag STALE
+    const std::string v2_pdf = build_multi_page_test_pdf("RBI NBFC Rule Revised", {
+        {"1.1 Scope", "This master circular applies to NBFC entities."},
+        {"3.2(b) Liquidity Reserve", "All Tier 1 NBFC entities shall hold 15.0% liquid asset buffer."}
+    });
+    write_bytes_file(doc_path, v2_pdf);
+
+    const auto audit_stale = provenance::reverify_report_provenance(report_jsonl, root.dir);
+    ASSERT_EQ(audit_stale.size(), 1u);
+    EXPECT_EQ(audit_stale[0].status, "STALE");
+}
+
+TEST(MetalBatchAndOrchestrationTest, BenchmarksKvPoolingAndIsolatesCorruptPdfInBatch) {
+    // 1. Acceptance Criterion 6: 30-doc sequential KV pool benchmark uses <1.5x VRAM and 0 reallocs
+    const auto bench = metal_batch::run_kv_pool_benchmark(30, 8, 256, 128);
+    EXPECT_TRUE(bench.passed);
+    EXPECT_EQ(bench.stats.allocations, 1u);
+    EXPECT_EQ(bench.stats.reallocations, 0u);
+    EXPECT_EQ(bench.stats.prefix_prefills, 1u);
+    EXPECT_EQ(bench.stats.prefix_reuses, 29u);
+    EXPECT_LT(bench.stats.vram_ratio, 1.5);
+
+    // 2. Acceptance Criterion 5: Batch processes PDFs, exports 3 formats, isolates corrupt PDF
+    TempDirGuard root(std::filesystem::temp_directory_path() / "cscrape_gtest_batch");
+    const std::filesystem::path inbox = root.dir / "inbox";
+    const std::filesystem::path out_dir = root.dir / "reports";
+
+    for (int i = 1; i <= 5; ++i) {
+        write_bytes_file(
+            inbox / ("nbfc_filing_" + std::to_string(i) + ".pdf"),
+            build_multi_page_test_pdf("NBFC Return #" + std::to_string(i), {{
+                "3.2(b) NBFC Capital & CRAR",
+                "NBFC portfolio #" + std::to_string(i) + " maintains 16.5% CRAR and Net Owned Fund Rs. 300 crore."
+            }}));
+    }
+    write_bytes_file(inbox / "corrupt_broken.pdf", "NOT_A_REAL_PDF_CORRUPT_HEADER_0000");
+
+    batch::BatchConfig cfg;
+    cfg.source_dir = inbox;
+    cfg.state_dir = root.dir / ".cscrape";
+    cfg.output_dir = out_dir;
+    cfg.sectors = {"NBFC"};
+    cfg.show_progress = false;
+
+    const auto rep = batch::run_batch_pipeline(cfg);
+    EXPECT_EQ(rep.total_files, 6u);
+    EXPECT_EQ(rep.succeeded, 5u);
+    EXPECT_EQ(rep.failed, 1u);
+    ASSERT_EQ(rep.errors.size(), 1u);
+    EXPECT_EQ(rep.errors[0].path.filename().string(), "corrupt_broken.pdf");
+
+    EXPECT_TRUE(std::filesystem::exists(rep.xlsx_path));
+    EXPECT_TRUE(std::filesystem::exists(rep.jsonl_path));
+    EXPECT_TRUE(std::filesystem::exists(rep.md_path));
+    EXPECT_TRUE(std::filesystem::exists(rep.errors_path));
+    EXPECT_LT(rep.kv_stats.vram_ratio, 1.5);
+    EXPECT_EQ(rep.kv_stats.reallocations, 0u);
 }
 
 } // namespace

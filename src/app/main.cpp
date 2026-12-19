@@ -1,12 +1,18 @@
 #include "app/cli_helpers.h"
+#include "batch/batch_runner.h"
+#include "chain/chain_tracker.h"
 #include "common/ml_export.h"
 #include "html_parsing/html_parsing.h"
+#include "impact/impact_engine.h"
 #include "intel/intel_engine.h"
 #include "intel/pdf_parser.h"
 #include "intel/tabular_export.h"
 #include "llm_backend/llm_backend.h"
+#include "metal_batch/metal_batch.h"
 #include "metal_ml/metal_ml.h"
 #include "pattern_analysis/pattern_analysis.h"
+#include "prefilter/section_prefilter.h"
+#include "provenance/provenance.h"
 #include "sentiment_analysis/sentiment_analysis.h"
 #include "ui/markdown_ui.h"
 #include "web_scraping/web_scraping.h"
@@ -187,6 +193,28 @@ std::optional<intel::CorpusSnapshot> load_or_build_baseline(
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc >= 2) {
+        const std::string_view subcmd = argv[1];
+        if (subcmd == "chain") {
+            return chain::run_chain_cli(argc - 1, argv + 1);
+        }
+        if (subcmd == "impact") {
+            return impact::run_impact_cli(argc - 1, argv + 1);
+        }
+        if (subcmd == "prefilter") {
+            return prefilter::run_prefilter_cli(argc - 1, argv + 1);
+        }
+        if (subcmd == "verify") {
+            return provenance::run_verify_cli(argc - 1, argv + 1);
+        }
+        if (subcmd == "batch") {
+            return batch::run_batch_cli(argc - 1, argv + 1);
+        }
+        if (subcmd == "bench-kv") {
+            return metal_batch::run_kv_benchmark_cli(argc - 1, argv + 1);
+        }
+    }
+
     auto parsed = cli::parse_args(argc, argv);
     if (!parsed.has_value()) {
         cli::print_usage(argc > 0 ? argv[0] : "cscrape");

@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace intel {
 
@@ -17,6 +18,7 @@ struct PdfExtractionInfo {
     std::string title;
     std::string author;
     std::string published_date;
+    std::vector<std::string> page_texts;
 };
 
 /// Returns true if the buffer begins with a valid PDF header ("%PDF-").

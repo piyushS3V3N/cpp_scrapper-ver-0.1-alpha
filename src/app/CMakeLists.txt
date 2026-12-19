@@ -4,6 +4,6 @@ target_include_directories(app_cli
     PRIVATE ${CMAKE_SOURCE_DIR}/src
 )
 target_link_libraries(app_cli
-    PUBLIC sentiment_analysis metal_ml doc_intel
+    PUBLIC sentiment_analysis metal_ml doc_intel batch_runner
     PRIVATE cscrape_warnings
 )

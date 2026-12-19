@@ -37,17 +37,24 @@ A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated de
 
 ```text
 ├── CMakeLists.txt
+├── Formula/cscrape.rb                # Homebrew formula for macOS arm64
 ├── src/
-│   ├── app/                          # CLI entry point, config loader, presets, wizard & --doctor
-│   ├── common/                       # Minimal JSON parser & JSONL exporter
+│   ├── app/                          # CLI entry point, subcommands, presets, wizard & --doctor
+│   ├── common/                       # SHA-256, SQLite RAII, document loader, JSON & JSONL
 │   ├── ui/                           # ANSI & raw Markdown terminal renderer
 │   ├── html_parsing/                 # libxml2 DOM/table cleaning & text metadata extraction
 │   ├── web_scraping/                 # Concurrent libcurl worker pool & search clients
 │   ├── sentiment_analysis/           # Cached VADER lexicon sentiment scorer
 │   ├── pattern_analysis/             # Entity, metric, and takeaway extraction
 │   ├── metal_ml/                     # Apple MLX Metal GPU embeddings & CPU fallback
-│   ├── llm_backend/                  # mlx-lm / Ollama / OpenAI HTTP & CLI client
-│   └── intel/                        # PDF parser, chunker, verifier, CSV/XLSX & diffs
+│   ├── metal_batch/                  # Persistent KV buffer pool & HTTP prefix-caching session
+│   ├── llm_backend/                  # mlx-lm / llama-server / Ollama / OpenAI HTTP & CLI client
+│   ├── intel/                        # PDF parser, chunker, verifier, CSV/XLSX & diffs
+│   ├── prefilter/                    # Deterministic TF-IDF + regulatory section filter
+│   ├── chain/                        # SQLite version chain tracker & >2-sigma anomaly detector
+│   ├── impact/                       # SQLite FTS5 cross-document impact propagation graph
+│   ├── provenance/                   # Citation chain-of-custody & STALE re-verification
+│   └── batch/                        # Parallel CPU + serialized Metal batch pipeline orchestrator
 ├── data/
 │   ├── sample/                       # Synthetic multi-period regulatory sample dataset
 │   └── real/                         # Real SEC / Federal Register test filings & baseline
@@ -56,27 +63,43 @@ A modern C++20 web scraping, local PDF/HTML filing ingestion, GPU-accelerated de
     └── test_main.cpp                 # GoogleTest unit & integration suite
 ```
 
+## Subcommands
+
+```bash
+cscrape chain track <url_or_dir> [--interval weekly] [--versions N]
+cscrape impact <new_doc.pdf> --corpus ./circulars/ [--output ./out_dir]
+cscrape prefilter <doc.pdf> --sectors "NBFC,Payments" [--profile ./profile.json] [--top-k 5]
+cscrape verify --provenance <report.jsonl> [--corpus ./circulars/] [--output provenance_audit.jsonl]
+cscrape batch --source ./inbox/ [--corpus ./circulars/] [--sectors "NBFC"] [--output ./reports/]
+cscrape bench-kv [--docs 30]
+```
+
 ## Prerequisites
 
 ### macOS (Homebrew)
 
 ```bash
-brew install cmake curl libxml2 zlib pkgconf mlx mlx-lm
+brew install cmake curl libxml2 zlib sqlite pkgconf mlx mlx-lm
 ```
 
 ### Ubuntu / Debian
 
 ```bash
 sudo apt update
-sudo apt install -y cmake g++ libcurl4-openssl-dev libxml2-dev zlib1g-dev pkg-config
+sudo apt install -y cmake g++ libcurl4-openssl-dev libxml2-dev zlib1g-dev libsqlite3-dev pkg-config
 ```
 
 ## Building & Testing
 
 ```bash
+# Release build (optimized, no sanitizer runtime dependencies)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
+# Debug build with ASan + UBSan
+cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
+cmake --build build-debug -j
 ```
 
 ## Full CLI Reference

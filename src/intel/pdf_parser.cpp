@@ -605,12 +605,24 @@ ExtractedDocument extract_document_from_pdf(
                 if (decompress_flate(stream_payload, decompressed)) {
                     ++info.streams_decompressed;
                     if (decompressed.find("BT") != std::string::npos) {
+                        const std::size_t before = raw_extracted.size();
                         extract_text_from_content_stream(decompressed, raw_extracted);
+                        if (raw_extracted.size() > before) {
+                            std::string pg = trim_pdf_text(
+                                std::string_view(raw_extracted).substr(before));
+                            if (!pg.empty()) info.page_texts.push_back(std::move(pg));
+                        }
                     }
                 }
 #endif
             } else if (stream_payload.find("BT") != std::string_view::npos) {
+                const std::size_t before = raw_extracted.size();
                 extract_text_from_content_stream(stream_payload, raw_extracted);
+                if (raw_extracted.size() > before) {
+                    std::string pg = trim_pdf_text(
+                        std::string_view(raw_extracted).substr(before));
+                    if (!pg.empty()) info.page_texts.push_back(std::move(pg));
+                }
             }
         }
 

@@ -195,7 +195,14 @@ std::filesystem::path default_user_config_path() {
 }
 
 void print_usage(std::string_view prog_name) {
-    std::cerr << "Usage: " << prog_name << " [options] [files/folders/URLs/query...]\n\n"
+    std::cerr << "Usage: " << prog_name << " [subcommand] [options] [files/folders/URLs/query...]\n\n"
+              << "Subcommands:\n"
+              << "  chain track <url_or_dir>    Temporal version tracking, SQLite history & >2-sigma anomaly detection\n"
+              << "  impact <doc> --corpus <dir> Cross-document SQLite FTS5 impact graph & contradiction analysis\n"
+              << "  prefilter <doc>             Deterministic TF-IDF/regex section filter (zero LLM calls)\n"
+              << "  verify --provenance <jsonl> Citation chain-of-custody & stale-source re-verification audit\n"
+              << "  batch --source <dir>        Full parallel+Metal pipeline orchestration with Excel/JSONL/MD\n"
+              << "  bench-kv [--docs 30]        Metal/CPU KV-cache pooling & prefix-reuse benchmark\n\n"
               << "Quick Start:\n"
               << "  " << prog_name << "                                  Launch interactive wizard (on TTY)\n"
               << "  " << prog_name << " \"apple mlx metal\"                Web search + insights\n"
@@ -806,11 +813,17 @@ int run_doctor_check(const CliOptions& opts) {
 
     std::cout << "cscrape Doctor Readiness Check\n"
               << "==============================\n";
-    std::cout << "[GPU / MLX]      "
-              << (gpu.mlx_enabled ? "PASS  " : "INFO  ")
-              << (gpu.mlx_enabled ? ("MLX " + gpu.mlx_version + " (" + gpu.device_name + ")")
-                                  : "CPU fallback active (MLX not linked)")
-              << '\n';
+    std::cout << "[GPU / MLX]      ";
+    if (!gpu.mlx_enabled) {
+        std::cout << "INFO  CPU fallback active (MLX not linked)\n";
+    } else if (gpu.metal_available) {
+        std::cout << "PASS  MLX " << gpu.mlx_version << " (" << gpu.device_name
+                  << ", Metal GPU active)\n";
+    } else {
+        std::cout << "INFO  MLX " << gpu.mlx_version << " ("
+                  << (gpu.device_name.empty() ? "CPU" : gpu.device_name)
+                  << ", Metal GPU unavailable in current session — CPU fallback)\n";
+    }
 #if defined(CSCRAPE_HAS_ZLIB) && CSCRAPE_HAS_ZLIB
     std::cout << "[PDF / zlib]     PASS  FlateDecode decompression enabled\n";
 #else
